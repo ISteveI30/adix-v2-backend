@@ -1,0 +1,55 @@
+name: adix-v2-backend
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: adix-v2-api
+
+    env_file:
+      - .env
+
+    ports:
+      - "127.0.0.1:4001:4000"
+
+    volumes:
+      - .:/app
+      - backend_node_modules:/app/node_modules
+      - backend_pnpm_store:/root/.local/share/pnpm/store
+
+    depends_on:
+      database:
+        condition: service_healthy
+
+    command: pnpm start:dev
+
+  database:
+    image: postgres:17.12-bookworm
+
+    container_name: adix-v2-db
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  backend_node_modules:
+  backend_pnpm_store:
