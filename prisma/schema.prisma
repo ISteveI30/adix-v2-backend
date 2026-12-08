@@ -7,3 +7,884 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+
+// ==================================================
+// ENUMS
+// ==================================================
+
+enum GuardianRelationship {
+  FATHER
+  MOTHER
+  BROTHER
+  SISTER
+  GRANDFATHER
+  GRANDMOTHER
+  UNCLE
+  AUNT
+  LEGAL_GUARDIAN
+  OTHER
+
+  @@map("guardian_relationship")
+}
+
+enum InterestedStatus {
+  ACTIVE
+  CONVERTED
+  ARCHIVED
+
+  @@map("interested_status")
+}
+
+enum AcademicPeriodStatus {
+  PLANNED
+  ACTIVE
+  FINISHED
+  CLOSED
+
+  @@map("academic_period_status")
+}
+
+enum CycleStatus {
+  PLANNED
+  ACTIVE
+  FINISHED
+  CANCELLED
+
+  @@map("cycle_status")
+}
+
+enum AcademicModality {
+  PRESENTIAL
+  VIRTUAL
+  HYBRID
+
+  @@map("academic_modality")
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  FINISHED
+  WITHDRAWN
+  TRANSFERRED
+  CANCELLED
+
+  @@map("enrollment_status")
+}
+
+enum EnrollmentAction {
+  CREATED
+  UPDATED
+  TRANSFERRED
+  RENEGOTIATED
+  WITHDRAWN
+  REACTIVATED
+  FINISHED
+  CANCELLED
+
+  @@map("enrollment_action")
+}
+
+enum ReceivableConcept {
+  TUITION
+  CARD
+  EXAM
+  OTHER
+
+  @@map("receivable_concept")
+}
+
+enum ReceivableStatus {
+  ACTIVE
+  CANCELLED
+  TRANSFERRED
+  RESTRUCTURED
+
+  @@map("receivable_status")
+}
+
+enum PaymentType {
+  PAYMENT
+  REVERSAL
+
+  @@map("payment_type")
+}
+
+enum ReceivableAdjustmentType {
+  INCREASE
+  DECREASE
+  WAIVER
+  TRANSFER_OUT
+  TRANSFER_IN
+  RESTRUCTURE_OUT
+  RESTRUCTURE_IN
+
+  @@map("receivable_adjustment_type")
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  ABSENT
+
+  @@map("attendance_status")
+}
+
+enum AttendanceRegistrationMethod {
+  BARCODE
+  MANUAL
+  BULK
+  SYSTEM
+
+  @@map("attendance_registration_method")
+}
+
+enum AcademicCalendarEventType {
+  HOLIDAY
+  SUSPENSION
+  RECOVERY
+  SPECIAL_CLASS
+  OTHER
+
+  @@map("academic_calendar_event_type")
+}
+
+enum ExamType {
+  DAILY
+  WEEKLY
+  MOCK
+
+  @@map("exam_type")
+}
+
+enum ExamStatus {
+  PLANNED
+  OPEN
+  COMPLETED
+  CLOSED
+  CANCELLED
+
+  @@map("exam_status")
+}
+
+enum ExamParticipantType {
+  INTERNAL
+  EXTERNAL
+
+  @@map("exam_participant_type")
+}
+
+enum ExamParticipantStatus {
+  REGISTERED
+  ATTENDED
+  ABSENT
+  CANCELLED
+
+  @@map("exam_participant_status")
+}
+
+enum SettingCategory {
+  GENERAL
+  ACADEMIC
+  FINANCIAL
+  ATTENDANCE
+  DOCUMENTS
+
+  @@map("setting_category")
+}
+
+enum AuditModule {
+  AUTH
+  STUDENTS
+  GUARDIANS
+  INTERESTED
+  ACADEMIC_PERIODS
+  CYCLES
+  ENROLLMENTS
+  ACCOUNTS_RECEIVABLE
+  PAYMENTS
+  ATTENDANCE
+  EXAMS
+  SETTINGS
+
+  @@map("audit_module")
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  ARCHIVE
+  RESTORE
+  CANCEL
+  REVERSE
+  TRANSFER
+  ADJUST
+  BULK_UPDATE
+  CLOSE
+  REOPEN
+  ACCESS_DENIED
+
+  @@map("audit_action")
+}
+
+// ==================================================
+// A. PEOPLE
+// ==================================================
+
+model Student {
+  id           Int       @id @default(autoincrement())
+  code         String    @unique @db.VarChar(20)
+  firstNames   String    @map("first_names") @db.VarChar(100)
+  lastNames    String    @map("last_names") @db.VarChar(100)
+  dni          String?   @unique @db.VarChar(8)
+  birthDate    DateTime? @map("birth_date") @db.Date
+  phone        String?   @db.VarChar(20)
+  email        String?   @db.VarChar(150)
+  address      String?   @db.VarChar(250)
+  school       String?   @db.VarChar(150)
+  observations String?   @db.Text
+  isActive     Boolean   @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  guardians          StudentGuardian[]
+  interested         Interested[]
+  enrollments        Enrollment[]
+  accountsReceivable AccountReceivable[]
+  payments           Payment[]
+  attendances        Attendance[]
+  examParticipants   ExamParticipant[]
+
+  @@index([lastNames, firstNames])
+  @@map("students")
+}
+
+model Guardian {
+  id               Int     @id @default(autoincrement())
+  firstNames       String  @map("first_names") @db.VarChar(100)
+  lastNames        String  @map("last_names") @db.VarChar(100)
+  dni              String? @unique @db.VarChar(8)
+  phone            String? @db.VarChar(20)
+  alternativePhone String? @map("alternative_phone") @db.VarChar(20)
+  email            String? @db.VarChar(150)
+  address          String? @db.VarChar(250)
+  observations     String? @db.Text
+  isActive         Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  students StudentGuardian[]
+
+  @@index([lastNames, firstNames])
+  @@map("guardians")
+}
+
+model StudentGuardian {
+  id           Int                  @id @default(autoincrement())
+  studentId    Int                  @map("student_id")
+  guardianId   Int                  @map("guardian_id")
+  relationship GuardianRelationship
+  isPrimary    Boolean              @default(false) @map("is_primary")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  student  Student  @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  guardian Guardian @relation(fields: [guardianId], references: [id], onDelete: Restrict)
+
+  @@unique([studentId, guardianId])
+  @@index([guardianId])
+  @@map("student_guardians")
+}
+
+model Interested {
+  id               Int              @id @default(autoincrement())
+  firstNames       String           @map("first_names") @db.VarChar(100)
+  lastNames        String?          @map("last_names") @db.VarChar(100)
+  dni              String?          @db.VarChar(8)
+  phone            String?          @db.VarChar(20)
+  email            String?          @db.VarChar(150)
+  academicPeriodId Int?             @map("academic_period_id")
+  cycleTypeId      Int?             @map("cycle_type_id")
+  studentId        Int?             @map("student_id")
+  observations     String?          @db.Text
+  status           InterestedStatus @default(ACTIVE)
+  convertedAt      DateTime?        @map("converted_at") @db.Timestamptz(3)
+  archivedAt       DateTime?        @map("archived_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  student        Student?        @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  academicPeriod AcademicPeriod? @relation(fields: [academicPeriodId], references: [id], onDelete: Restrict)
+  cycleType      CycleType?      @relation(fields: [cycleTypeId], references: [id], onDelete: Restrict)
+
+  @@index([status, createdAt])
+  @@index([academicPeriodId])
+  @@index([cycleTypeId])
+  @@index([studentId])
+  @@index([lastNames, firstNames])
+  @@map("interested")
+}
+
+// ==================================================
+// B. ACADEMIC CONFIGURATION
+// ==================================================
+
+model AcademicPeriod {
+  id           Int                  @id @default(autoincrement())
+  code         String               @unique @db.VarChar(20)
+  name         String               @db.VarChar(100)
+  year         Int
+  startDate    DateTime             @map("start_date") @db.Date
+  endDate      DateTime             @map("end_date") @db.Date
+  status       AcademicPeriodStatus @default(PLANNED)
+  observations String?              @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  cycles         Cycle[]
+  interested     Interested[]
+  calendarEvents AcademicCalendar[]
+  exams          Exam[]
+
+  @@index([year, status])
+  @@map("academic_periods")
+}
+
+model CycleType {
+  id          Int     @id @default(autoincrement())
+  name        String  @unique @db.VarChar(100)
+  description String? @db.Text
+  isActive    Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  cycles     Cycle[]
+  interested Interested[]
+
+  @@map("cycle_types")
+}
+
+model Cycle {
+  id               Int         @id @default(autoincrement())
+  academicPeriodId Int         @map("academic_period_id")
+  cycleTypeId      Int         @map("cycle_type_id")
+  name             String      @db.VarChar(120)
+  startDate        DateTime    @map("start_date") @db.Date
+  endDate          DateTime    @map("end_date") @db.Date
+  status           CycleStatus @default(PLANNED)
+  observations     String?     @db.Text
+  attendanceDays   Int[]       @default([1, 2, 3, 4, 5, 6]) @map("attendance_days")
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  academicPeriod AcademicPeriod @relation(fields: [academicPeriodId], references: [id], onDelete: Restrict)
+  cycleType      CycleType      @relation(fields: [cycleTypeId], references: [id], onDelete: Restrict)
+
+  groups         CycleGroup[]
+  enrollments    Enrollment[]
+  calendarEvents AcademicCalendar[]
+  examCycles     ExamCycle[]
+
+  @@unique([id, academicPeriodId])
+  @@unique([academicPeriodId, name])
+  @@index([academicPeriodId, status])
+  @@index([cycleTypeId])
+  @@map("cycles")
+}
+
+model CycleGroup {
+  id               Int               @id @default(autoincrement())
+  cycleId          Int               @map("cycle_id")
+  name             String            @db.VarChar(100)
+  areaId           Int?              @map("area_id")
+  shiftId          Int?              @map("shift_id")
+  classroomId      Int?              @map("classroom_id")
+  modality         AcademicModality?
+  entryTime        DateTime?         @map("entry_time") @db.Time(0)
+  exitTime         DateTime?         @map("exit_time") @db.Time(0)
+  toleranceMinutes Int?              @map("tolerance_minutes")
+  observations     String?           @db.Text
+  isActive         Boolean           @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  cycle     Cycle      @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+  area      Area?      @relation(fields: [areaId], references: [id], onDelete: Restrict)
+  shift     Shift?     @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  classroom Classroom? @relation(fields: [classroomId], references: [id], onDelete: Restrict)
+
+  enrollments Enrollment[]
+
+  @@unique([cycleId, name])
+  @@unique([id, cycleId])
+  @@index([cycleId, isActive])
+  @@index([areaId])
+  @@index([shiftId])
+  @@index([classroomId])
+  @@map("cycle_groups")
+}
+
+model Area {
+  id          Int     @id @default(autoincrement())
+  code        String  @unique @db.VarChar(10)
+  name        String  @unique @db.VarChar(150)
+  description String? @db.Text
+  isActive    Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  careers     Career[]
+  groups      CycleGroup[]
+  enrollments Enrollment[]
+
+  @@map("areas")
+}
+
+model Career {
+  id       Int     @id @default(autoincrement())
+  areaId   Int     @map("area_id")
+  name     String  @unique @db.VarChar(150)
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  area        Area         @relation(fields: [areaId], references: [id], onDelete: Restrict)
+  enrollments Enrollment[]
+
+  @@index([areaId, isActive])
+  @@map("careers")
+}
+
+model Shift {
+  id               Int       @id @default(autoincrement())
+  code             String    @unique @db.VarChar(20)
+  name             String    @unique @db.VarChar(50)
+  startTime        DateTime? @map("start_time") @db.Time(0)
+  endTime          DateTime? @map("end_time") @db.Time(0)
+  toleranceMinutes Int       @default(0) @map("tolerance_minutes")
+  isActive         Boolean   @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  groups      CycleGroup[]
+  enrollments Enrollment[]
+  attendances Attendance[]
+
+  @@map("shifts")
+}
+
+model Classroom {
+  id           Int     @id @default(autoincrement())
+  code         String  @unique @db.VarChar(20)
+  name         String  @db.VarChar(100)
+  capacity     Int?
+  observations String? @db.Text
+  isActive     Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  groups      CycleGroup[]
+  enrollments Enrollment[]
+
+  @@map("classrooms")
+}
+
+// ==================================================
+// C. ENROLLMENTS
+// ==================================================
+
+model Enrollment {
+  id              Int               @id @default(autoincrement())
+  studentId       Int               @map("student_id")
+  cycleId         Int               @map("cycle_id")
+  cycleGroupId    Int?              @map("cycle_group_id")
+  areaId          Int?              @map("area_id")
+  careerId        Int?              @map("career_id")
+  shiftId         Int?              @map("shift_id")
+  classroomId     Int?              @map("classroom_id")
+  modality        AcademicModality?
+  targetAdmission String?           @map("target_admission") @db.VarChar(30)
+
+  enrollmentDate DateTime  @map("enrollment_date") @db.Date
+  startDate      DateTime  @map("start_date") @db.Date
+  endDate        DateTime  @map("end_date") @db.Date
+  closedDate     DateTime? @map("closed_date") @db.Date
+
+  tuitionAmount  Decimal @map("tuition_amount") @db.Decimal(12, 2)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  cardAmount     Decimal @default(0) @map("card_amount") @db.Decimal(12, 2)
+
+  status       EnrollmentStatus @default(ACTIVE)
+  observations String?          @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  student    Student     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  cycle      Cycle       @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+  cycleGroup CycleGroup? @relation(fields: [cycleGroupId, cycleId], references: [id, cycleId], onDelete: Restrict)
+  area       Area?       @relation(fields: [areaId], references: [id], onDelete: Restrict)
+  career     Career?     @relation(fields: [careerId], references: [id], onDelete: Restrict)
+  shift      Shift?      @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  classroom  Classroom?  @relation(fields: [classroomId], references: [id], onDelete: Restrict)
+
+  history            EnrollmentHistory[] @relation("EnrollmentHistorySource")
+  incomingHistory    EnrollmentHistory[] @relation("EnrollmentHistoryTarget")
+  accountsReceivable AccountReceivable[]
+  attendances        Attendance[]
+  examParticipants   ExamParticipant[]
+
+  @@unique([id, studentId])
+  @@index([studentId, status])
+  @@index([cycleId, status])
+  @@index([cycleGroupId, status])
+  @@index([areaId])
+  @@index([careerId])
+  @@index([shiftId])
+  @@index([classroomId])
+  @@index([enrollmentDate])
+  @@index([status, endDate])
+  @@map("enrollments")
+}
+
+model EnrollmentHistory {
+  id                 Int              @id @default(autoincrement())
+  enrollmentId       Int              @map("enrollment_id")
+  targetEnrollmentId Int?             @map("target_enrollment_id")
+  action             EnrollmentAction
+  previousData       Json?            @map("previous_data") @db.JsonB
+  newData            Json?            @map("new_data") @db.JsonB
+  reason             String?          @db.Text
+  performedBy        String           @map("performed_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  enrollment       Enrollment  @relation("EnrollmentHistorySource", fields: [enrollmentId], references: [id], onDelete: Restrict)
+  targetEnrollment Enrollment? @relation("EnrollmentHistoryTarget", fields: [targetEnrollmentId], references: [id], onDelete: Restrict)
+
+  @@index([enrollmentId, createdAt])
+  @@index([targetEnrollmentId])
+  @@map("enrollment_history")
+}
+
+// ==================================================
+// D. FINANCIAL MANAGEMENT
+// ==================================================
+
+model AccountReceivable {
+  id                Int  @id @default(autoincrement())
+  studentId         Int  @map("student_id")
+  enrollmentId      Int? @map("enrollment_id")
+  examParticipantId Int? @map("exam_participant_id")
+
+  concept           ReceivableConcept
+  description       String            @db.VarChar(200)
+  installmentNumber Int?              @map("installment_number")
+  amount            Decimal           @db.Decimal(12, 2)
+  dueDate           DateTime          @map("due_date") @db.Date
+  status            ReceivableStatus  @default(ACTIVE)
+  observations      String?           @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  student    Student     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  enrollment Enrollment? @relation(fields: [enrollmentId, studentId], references: [id, studentId], onDelete: Restrict)
+
+  allocations     PaymentAllocation[]
+  adjustments     ReceivableAdjustment[]
+  examParticipant ExamParticipant?       @relation(fields: [examParticipantId, studentId], references: [id, studentId], onDelete: Restrict)
+
+  @@index([studentId, status, dueDate])
+  @@index([enrollmentId, concept, installmentNumber])
+  @@index([examParticipantId])
+  @@index([status, dueDate])
+  @@map("accounts_receivable")
+}
+
+model Payment {
+  id                Int    @id @default(autoincrement())
+  operationCode     String @map("operation_code") @db.Uuid
+  receiptNumber     String @map("receipt_number") @db.VarChar(50)
+  studentId         Int    @map("student_id")
+  paymentMethodId   Int    @map("payment_method_id")
+  originalPaymentId Int?   @unique @map("original_payment_id")
+
+  type           PaymentType @default(PAYMENT)
+  amount         Decimal     @db.Decimal(12, 2)
+  paymentDate    DateTime    @map("payment_date") @db.Date
+  reference      String?     @db.VarChar(150)
+  observations   String?     @db.Text
+  reversalReason String?     @map("reversal_reason") @db.Text
+  idempotencyKey String?     @unique @map("idempotency_key") @db.Uuid
+  performedBy    String      @map("performed_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  student       Student       @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  paymentMethod PaymentMethod @relation(fields: [paymentMethodId], references: [id], onDelete: Restrict)
+
+  originalPayment Payment? @relation("PaymentReversal", fields: [originalPaymentId], references: [id], onDelete: Restrict)
+  reversal        Payment? @relation("PaymentReversal")
+
+  allocations PaymentAllocation[]
+
+  @@index([operationCode])
+  @@index([receiptNumber])
+  @@index([studentId, paymentDate])
+  @@index([paymentDate, type])
+  @@index([paymentMethodId, paymentDate])
+  @@map("payments")
+}
+
+model PaymentAllocation {
+  id                  Int     @id @default(autoincrement())
+  paymentId           Int     @map("payment_id")
+  accountReceivableId Int     @map("account_receivable_id")
+  amount              Decimal @db.Decimal(12, 2)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  payment           Payment           @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  accountReceivable AccountReceivable @relation(fields: [accountReceivableId], references: [id], onDelete: Restrict)
+
+  @@unique([paymentId, accountReceivableId])
+  @@index([accountReceivableId])
+  @@map("payment_allocations")
+}
+
+model PaymentMethod {
+  id                Int     @id @default(autoincrement())
+  code              String  @unique @db.VarChar(30)
+  name              String  @unique @db.VarChar(100)
+  requiresReference Boolean @default(false) @map("requires_reference")
+  isActive          Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  payments Payment[]
+
+  @@map("payment_methods")
+}
+
+model ReceivableAdjustment {
+  id                  Int    @id @default(autoincrement())
+  accountReceivableId Int    @map("account_receivable_id")
+  operationCode       String @map("operation_code") @db.Uuid
+
+  type        ReceivableAdjustmentType
+  amount      Decimal                  @db.Decimal(12, 2)
+  reason      String                   @db.Text
+  performedBy String                   @map("performed_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  accountReceivable AccountReceivable @relation(fields: [accountReceivableId], references: [id], onDelete: Restrict)
+
+  @@index([accountReceivableId, createdAt])
+  @@index([operationCode])
+  @@map("receivable_adjustments")
+}
+
+// ==================================================
+// E. ATTENDANCE
+// ==================================================
+
+model Attendance {
+  id            Int  @id @default(autoincrement())
+  studentId     Int  @map("student_id")
+  enrollmentId  Int  @map("enrollment_id")
+  actualShiftId Int? @map("actual_shift_id")
+
+  attendanceDate     DateTime                     @map("attendance_date") @db.Date
+  entryAt            DateTime?                    @map("entry_at") @db.Timestamptz(3)
+  status             AttendanceStatus
+  registrationMethod AttendanceRegistrationMethod @map("registration_method")
+
+  scheduledEntryTime      DateTime? @map("scheduled_entry_time") @db.Time(0)
+  appliedToleranceMinutes Int?      @map("applied_tolerance_minutes")
+  isRecovery              Boolean   @default(false) @map("is_recovery")
+
+  isJustified   Boolean   @default(false) @map("is_justified")
+  justification String?   @db.Text
+  justifiedAt   DateTime? @map("justified_at") @db.Timestamptz(3)
+  justifiedBy   String?   @map("justified_by") @db.VarChar(100)
+
+  observations String? @db.Text
+  registeredBy String  @map("registered_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  student     Student    @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  enrollment  Enrollment @relation(fields: [enrollmentId, studentId], references: [id, studentId], onDelete: Restrict)
+  actualShift Shift?     @relation(fields: [actualShiftId], references: [id], onDelete: Restrict)
+
+  @@unique([studentId, attendanceDate])
+  @@index([enrollmentId, attendanceDate])
+  @@index([attendanceDate, status])
+  @@index([actualShiftId, attendanceDate])
+  @@map("attendances")
+}
+
+model AcademicCalendar {
+  id               Int  @id @default(autoincrement())
+  academicPeriodId Int  @map("academic_period_id")
+  cycleId          Int? @map("cycle_id")
+
+  eventDate          DateTime                  @map("event_date") @db.Date
+  eventType          AcademicCalendarEventType @map("event_type")
+  title              String                    @db.VarChar(150)
+  description        String?                   @db.Text
+  requiresAttendance Boolean                   @map("requires_attendance")
+  isActive           Boolean                   @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  academicPeriod AcademicPeriod @relation(fields: [academicPeriodId], references: [id], onDelete: Restrict)
+  cycle          Cycle?         @relation(fields: [cycleId, academicPeriodId], references: [id, academicPeriodId], onDelete: Restrict)
+
+  @@index([academicPeriodId, eventDate])
+  @@index([cycleId, eventDate])
+  @@map("academic_calendar")
+}
+
+// ==================================================
+// F. EXAMINATIONS
+// ==================================================
+
+model Exam {
+  id               Int               @id @default(autoincrement())
+  academicPeriodId Int               @map("academic_period_id")
+  title            String            @db.VarChar(150)
+  examType         ExamType          @map("exam_type")
+  examDate         DateTime          @map("exam_date") @db.Date
+  startTime        DateTime?         @map("start_time") @db.Time(0)
+  endTime          DateTime?         @map("end_time") @db.Time(0)
+  modality         AcademicModality?
+  status           ExamStatus        @default(PLANNED)
+  allowsExternal   Boolean           @default(false) @map("allows_external")
+  defaultFee       Decimal           @default(0) @map("default_fee") @db.Decimal(12, 2)
+
+  totalQuestions     Int     @map("total_questions")
+  pointsPerCorrect   Decimal @default(4) @map("points_per_correct") @db.Decimal(10, 4)
+  pointsPerIncorrect Decimal @default(1) @map("points_per_incorrect") @db.Decimal(10, 4)
+  pointsPerBlank     Decimal @default(0) @map("points_per_blank") @db.Decimal(10, 4)
+
+  observations String? @db.Text
+  createdBy    String  @map("created_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  academicPeriod AcademicPeriod @relation(fields: [academicPeriodId], references: [id], onDelete: Restrict)
+
+  cycles       ExamCycle[]
+  participants ExamParticipant[]
+
+  @@index([academicPeriodId, examDate])
+  @@index([academicPeriodId, examType, examDate])
+  @@index([status, examDate])
+  @@map("exams")
+}
+
+model ExamCycle {
+  id      Int @id @default(autoincrement())
+  examId  Int @map("exam_id")
+  cycleId Int @map("cycle_id")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  exam  Exam  @relation(fields: [examId], references: [id], onDelete: Restrict)
+  cycle Cycle @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+
+  @@unique([examId, cycleId])
+  @@index([cycleId])
+  @@map("exam_cycles")
+}
+
+model ExamParticipant {
+  id              Int                   @id @default(autoincrement())
+  examId          Int                   @map("exam_id")
+  studentId       Int                   @map("student_id")
+  enrollmentId    Int?                  @map("enrollment_id")
+  participantType ExamParticipantType   @map("participant_type")
+  status          ExamParticipantStatus @default(REGISTERED)
+  feeAmount       Decimal               @default(0) @map("fee_amount") @db.Decimal(12, 2)
+
+  correctAnswers   Int?     @map("correct_answers")
+  incorrectAnswers Int?     @map("incorrect_answers")
+  blankAnswers     Int?     @map("blank_answers")
+  score            Decimal? @db.Decimal(12, 4)
+
+  gradedAt     DateTime? @map("graded_at") @db.Timestamptz(3)
+  gradedBy     String?   @map("graded_by") @db.VarChar(100)
+  observations String?   @db.Text
+  registeredBy String    @map("registered_by") @db.VarChar(100)
+
+  registeredAt DateTime @default(now()) @map("registered_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  exam       Exam        @relation(fields: [examId], references: [id], onDelete: Restrict)
+  student    Student     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  enrollment Enrollment? @relation(fields: [enrollmentId, studentId], references: [id, studentId], onDelete: Restrict)
+
+  accountsReceivable AccountReceivable[]
+
+  @@unique([id, studentId])
+  @@unique([examId, studentId])
+  @@index([studentId])
+  @@index([enrollmentId])
+  @@index([examId, status])
+  @@index([examId, score(sort: Desc)])
+  @@map("exam_participants")
+}
+
+// ==================================================
+// G. ADMINISTRATION
+// ==================================================
+
+model Setting {
+  id          Int             @id @default(autoincrement())
+  key         String          @unique @db.VarChar(100)
+  value       Json            @db.JsonB
+  category    SettingCategory @default(GENERAL)
+  description String?         @db.VarChar(250)
+  updatedBy   String?         @map("updated_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([category])
+  @@map("settings")
+}
+
+model AuditLog {
+  id           Int         @id @default(autoincrement())
+  module       AuditModule
+  action       AuditAction
+  entity       String      @db.VarChar(100)
+  entityId     Int?        @map("entity_id")
+  previousData Json?       @map("previous_data") @db.JsonB
+  newData      Json?       @map("new_data") @db.JsonB
+  description  String?     @db.Text
+  performedBy  String      @map("performed_by") @db.VarChar(100)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([module, createdAt])
+  @@index([entity, entityId, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
