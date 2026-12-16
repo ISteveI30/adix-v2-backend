@@ -242,6 +242,7 @@ model Student {
   address      String?   @db.VarChar(250)
   school       String?   @db.VarChar(150)
   observations String?   @db.Text
+  isExternal   Boolean   @default(false) @map("is_external")
   isActive     Boolean   @default(true) @map("is_active")
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -384,10 +385,12 @@ model Cycle {
   academicPeriod AcademicPeriod @relation(fields: [academicPeriodId], references: [id], onDelete: Restrict)
   cycleType      CycleType      @relation(fields: [cycleTypeId], references: [id], onDelete: Restrict)
 
-  groups         CycleGroup[]
-  enrollments    Enrollment[]
-  calendarEvents AcademicCalendar[]
-  examCycles     ExamCycle[]
+  groups               CycleGroup[]
+  enrollments          Enrollment[]
+  calendarEvents       AcademicCalendar[]
+  examCycles           ExamCycle[]
+  examParticipants     ExamParticipant[]
+  attendanceRecoveries AttendanceRecovery[]
 
   @@unique([id, academicPeriodId])
   @@unique([academicPeriodId, name])
@@ -418,7 +421,12 @@ model CycleGroup {
   shift     Shift?     @relation(fields: [shiftId], references: [id], onDelete: Restrict)
   classroom Classroom? @relation(fields: [classroomId], references: [id], onDelete: Restrict)
 
-  enrollments Enrollment[]
+  earlyEntryTime       DateTime?            @map("early_entry_time") @db.Time(0)
+  attendanceRecoveries AttendanceRecovery[]
+  enrollments          Enrollment[]
+  schedules            CycleGroupSchedule[]
+  examGroups           ExamGroup[]
+  examParticipants     ExamParticipant[]
 
   @@unique([cycleId, name])
   @@unique([id, cycleId])
@@ -427,6 +435,24 @@ model CycleGroup {
   @@index([shiftId])
   @@index([classroomId])
   @@map("cycle_groups")
+}
+
+model CycleGroupSchedule {
+  id               Int      @id @default(autoincrement())
+  cycleGroupId     Int      @map("cycle_group_id")
+  dayOfWeek        Int      @map("day_of_week")
+  entryTime        DateTime @map("entry_time") @db.Time(0)
+  exitTime         DateTime @map("exit_time") @db.Time(0)
+  toleranceMinutes Int?     @map("tolerance_minutes")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  cycleGroup     CycleGroup @relation(fields: [cycleGroupId], references: [id], onDelete: Restrict)
+  earlyEntryTime DateTime?  @map("early_entry_time") @db.Time(0)
+
+  @@unique([cycleGroupId, dayOfWeek])
+  @@map("cycle_group_schedules")
 }
 
 model Area {
@@ -439,24 +465,28 @@ model Area {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  careers     Career[]
-  groups      CycleGroup[]
-  enrollments Enrollment[]
+  careers          Career[]
+  groups           CycleGroup[]
+  enrollments      Enrollment[]
+  examParticipants ExamParticipant[]
 
   @@map("areas")
 }
 
 model Career {
-  id       Int     @id @default(autoincrement())
-  areaId   Int     @map("area_id")
-  name     String  @unique @db.VarChar(150)
-  isActive Boolean @default(true) @map("is_active")
+  referenceVacancies Int?    @map("reference_vacancies")
+  id                 Int     @id @default(autoincrement())
+  areaId             Int     @map("area_id")
+  name               String  @unique @db.VarChar(150)
+  isActive           Boolean @default(true) @map("is_active")
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  area        Area         @relation(fields: [areaId], references: [id], onDelete: Restrict)
-  enrollments Enrollment[]
+  area             Area                @relation(fields: [areaId], references: [id], onDelete: Restrict)
+  enrollments      Enrollment[]
+  examParticipants ExamParticipant[]
+  examVacancies    ExamCareerVacancy[]
 
   @@index([areaId, isActive])
   @@map("careers")
@@ -471,12 +501,14 @@ model Shift {
   toleranceMinutes Int       @default(0) @map("tolerance_minutes")
   isActive         Boolean   @default(true) @map("is_active")
 
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  earlyEntryTime DateTime? @map("early_entry_time") @db.Time(0)
 
-  groups      CycleGroup[]
-  enrollments Enrollment[]
-  attendances Attendance[]
+  attendanceRecoveries AttendanceRecovery[]
+  groups               CycleGroup[]
+  enrollments          Enrollment[]
+  attendances          Attendance[]
 
   @@map("shifts")
 }
@@ -726,6 +758,10 @@ model Attendance {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
+  scheduledEarlyEntryTime DateTime?           @map("scheduled_early_entry_time") @db.Time(0)
+  scheduledExitTime       DateTime?           @map("scheduled_exit_time") @db.Time(0)
+  recovery                AttendanceRecovery?
+
   student     Student    @relation(fields: [studentId], references: [id], onDelete: Restrict)
   enrollment  Enrollment @relation(fields: [enrollmentId, studentId], references: [id, studentId], onDelete: Restrict)
   actualShift Shift?     @relation(fields: [actualShiftId], references: [id], onDelete: Restrict)
@@ -764,18 +800,59 @@ model AcademicCalendar {
 // F. EXAMINATIONS
 // ==================================================
 
+model Subject {
+  id        Int      @id @default(autoincrement())
+  name      String   @unique @db.VarChar(100)
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  exams     Exam[]
+
+  @@map("subjects")
+}
+
+model ExamGroup {
+  examId       Int @map("exam_id")
+  cycleId      Int @map("cycle_id")
+  cycleGroupId Int @map("cycle_group_id")
+
+  examCycle  ExamCycle  @relation(fields: [examId, cycleId], references: [examId, cycleId], onDelete: Restrict)
+  cycleGroup CycleGroup @relation(fields: [cycleGroupId, cycleId], references: [id, cycleId], onDelete: Restrict)
+
+  @@id([examId, cycleGroupId])
+  @@index([examId, cycleId])
+  @@index([cycleGroupId, cycleId])
+  @@map("exam_groups")
+}
+
+model ExamCareerVacancy {
+  examId    Int @map("exam_id")
+  careerId  Int @map("career_id")
+  vacancies Int
+
+  exam   Exam   @relation(fields: [examId], references: [id], onDelete: Restrict)
+  career Career @relation(fields: [careerId], references: [id], onDelete: Restrict)
+
+  @@id([examId, careerId])
+  @@index([careerId])
+  @@map("exam_career_vacancies")
+}
+
 model Exam {
-  id               Int               @id @default(autoincrement())
-  academicPeriodId Int               @map("academic_period_id")
-  title            String            @db.VarChar(150)
-  examType         ExamType          @map("exam_type")
-  examDate         DateTime          @map("exam_date") @db.Date
-  startTime        DateTime?         @map("start_time") @db.Time(0)
-  endTime          DateTime?         @map("end_time") @db.Time(0)
-  modality         AcademicModality?
-  status           ExamStatus        @default(PLANNED)
-  allowsExternal   Boolean           @default(false) @map("allows_external")
-  defaultFee       Decimal           @default(0) @map("default_fee") @db.Decimal(12, 2)
+  simulateAdmission Boolean           @default(false) @map("simulate_admission")
+  id                Int               @id @default(autoincrement())
+  academicPeriodId  Int               @map("academic_period_id")
+  title             String            @db.VarChar(150)
+  examType          ExamType          @map("exam_type")
+  examDate          DateTime          @map("exam_date") @db.Date
+  startTime         DateTime?         @map("start_time") @db.Time(0)
+  endTime           DateTime?         @map("end_time") @db.Time(0)
+  modality          AcademicModality?
+  status            ExamStatus        @default(PLANNED)
+  allowsExternal    Boolean           @default(false) @map("allows_external")
+  defaultFee        Decimal           @default(0) @map("default_fee") @db.Decimal(12, 2)
+  externalFee       Decimal           @default(0) @map("external_fee") @db.Decimal(12, 2)
+  subjectId         Int?              @map("subject_id")
 
   totalQuestions     Int     @map("total_questions")
   pointsPerCorrect   Decimal @default(4) @map("points_per_correct") @db.Decimal(10, 4)
@@ -790,24 +867,30 @@ model Exam {
 
   academicPeriod AcademicPeriod @relation(fields: [academicPeriodId], references: [id], onDelete: Restrict)
 
+  subject      Subject?            @relation(fields: [subjectId], references: [id], onDelete: Restrict)
   cycles       ExamCycle[]
+  vacancies    ExamCareerVacancy[]
   participants ExamParticipant[]
 
   @@index([academicPeriodId, examDate])
   @@index([academicPeriodId, examType, examDate])
   @@index([status, examDate])
+  @@index([subjectId])
   @@map("exams")
 }
 
 model ExamCycle {
-  id      Int @id @default(autoincrement())
-  examId  Int @map("exam_id")
-  cycleId Int @map("cycle_id")
+  id        Int     @id @default(autoincrement())
+  examId    Int     @map("exam_id")
+  cycleId   Int     @map("cycle_id")
+  allGroups Boolean @default(true) @map("all_groups")
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   exam  Exam  @relation(fields: [examId], references: [id], onDelete: Restrict)
   cycle Cycle @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+
+  groups ExamGroup[]
 
   @@unique([examId, cycleId])
   @@index([cycleId])
@@ -822,6 +905,11 @@ model ExamParticipant {
   participantType ExamParticipantType   @map("participant_type")
   status          ExamParticipantStatus @default(REGISTERED)
   feeAmount       Decimal               @default(0) @map("fee_amount") @db.Decimal(12, 2)
+  discountAmount  Decimal               @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  cycleId         Int?                  @map("cycle_id")
+  cycleGroupId    Int?                  @map("cycle_group_id")
+  areaId          Int?                  @map("area_id")
+  careerId        Int?                  @map("career_id")
 
   correctAnswers   Int?     @map("correct_answers")
   incorrectAnswers Int?     @map("incorrect_answers")
@@ -840,6 +928,11 @@ model ExamParticipant {
   student    Student     @relation(fields: [studentId], references: [id], onDelete: Restrict)
   enrollment Enrollment? @relation(fields: [enrollmentId, studentId], references: [id, studentId], onDelete: Restrict)
 
+  cycle      Cycle?      @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+  cycleGroup CycleGroup? @relation(fields: [cycleGroupId, cycleId], references: [id, cycleId], onDelete: Restrict)
+  area       Area?       @relation(fields: [areaId], references: [id], onDelete: Restrict)
+  career     Career?     @relation(fields: [careerId], references: [id], onDelete: Restrict)
+
   accountsReceivable AccountReceivable[]
 
   @@unique([id, studentId])
@@ -848,6 +941,8 @@ model ExamParticipant {
   @@index([enrollmentId])
   @@index([examId, status])
   @@index([examId, score(sort: Desc)])
+  @@index([examId, cycleId])
+  @@index([examId, careerId, score(sort: Desc)])
   @@map("exam_participants")
 }
 
@@ -887,4 +982,56 @@ model AuditLog {
   @@index([entity, entityId, createdAt])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+enum AttendanceRecoveryStatus {
+  PLANNED
+  COMPLETED
+  CANCELLED
+
+  @@map("attendance_recovery_status")
+}
+
+model AttendanceRecovery {
+  id Int @id @default(autoincrement())
+
+  attendanceId Int  @unique @map("attendance_id")
+  cycleId      Int  @map("cycle_id")
+  cycleGroupId Int? @map("cycle_group_id")
+  shiftId      Int  @map("shift_id")
+
+  recoveryDate DateTime                 @map("recovery_date") @db.Date
+  status       AttendanceRecoveryStatus @default(PLANNED)
+
+  entryAt DateTime? @map("entry_at") @db.Timestamptz(3)
+
+  scheduledEarlyEntryTime DateTime? @map("scheduled_early_entry_time") @db.Time(0)
+  scheduledEntryTime      DateTime? @map("scheduled_entry_time") @db.Time(0)
+  scheduledExitTime       DateTime? @map("scheduled_exit_time") @db.Time(0)
+  appliedToleranceMinutes Int?      @map("applied_tolerance_minutes")
+
+  attendanceStatus AttendanceStatus? @map("attendance_status")
+
+  observations       String? @db.Text
+  cancellationReason String? @map("cancellation_reason") @db.Text
+
+  registeredBy String  @map("registered_by") @db.VarChar(100)
+  confirmedBy  String? @map("confirmed_by") @db.VarChar(100)
+  cancelledBy  String? @map("cancelled_by") @db.VarChar(100)
+
+  confirmedAt DateTime? @map("confirmed_at") @db.Timestamptz(3)
+  cancelledAt DateTime? @map("cancelled_at") @db.Timestamptz(3)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  attendance Attendance  @relation(fields: [attendanceId], references: [id], onDelete: Restrict)
+  cycle      Cycle       @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+  cycleGroup CycleGroup? @relation(fields: [cycleGroupId, cycleId], references: [id, cycleId], onDelete: Restrict)
+  shift      Shift       @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+
+  @@index([recoveryDate, status])
+  @@index([cycleId, recoveryDate])
+  @@index([shiftId, recoveryDate])
+  @@map("attendance_recoveries")
 }

@@ -1,4 +1,3 @@
-
 import {
   CanActivate,
   ExecutionContext,
@@ -33,53 +32,33 @@ export class ClerkAuthGuard implements CanActivate {
     private readonly reflector: Reflector,
   ) {
     this.clerkClient = createClerkClient({
-      publishableKey: config.getOrThrow<string>(
-        'CLERK_PUBLISHABLE_KEY',
-      ),
-      secretKey: config.getOrThrow<string>(
-        'CLERK_SECRET_KEY',
-      ),
+      publishableKey: config.getOrThrow<string>('CLERK_PUBLISHABLE_KEY'),
+      secretKey: config.getOrThrow<string>('CLERK_SECRET_KEY'),
     });
 
-    this.frontendUrl = new URL(
-      config.getOrThrow<string>('FRONTEND_URL'),
-    ).origin;
+    this.frontendUrl = new URL(config.getOrThrow<string>('FRONTEND_URL')).origin;
 
-    this.backendUrl = config.getOrThrow<string>(
-      'BACKEND_URL',
-    );
+    this.backendUrl = config.getOrThrow<string>('BACKEND_URL');
 
-    this.allowedUserId = config.getOrThrow<string>(
-      'CLERK_ALLOWED_USER_ID',
-    );
+    this.allowedUserId = config.getOrThrow<string>('CLERK_ALLOWED_USER_ID');
   }
 
-  async canActivate(
-    context: ExecutionContext,
-  ): Promise<boolean> {
-    const isPublic =
-      this.reflector.getAllAndOverride<boolean>(
-        IS_PUBLIC_KEY,
-        [
-          context.getHandler(),
-          context.getClass(),
-        ],
-      );
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
 
     if (isPublic) {
       return true;
     }
 
-    const request = context
-      .switchToHttp()
-      .getRequest<AuthenticatedRequest>();
+    const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
 
     const authorization = request.headers.authorization;
 
     if (!authorization?.startsWith('Bearer ')) {
-      throw new UnauthorizedException(
-        'Authentication required',
-      );
+      throw new UnauthorizedException('Authentication required');
     }
 
     const headers = new Headers({
@@ -94,13 +73,10 @@ export class ClerkAuthGuard implements CanActivate {
 
     requestUrl.pathname = request.path;
 
-    const clerkRequest = new globalThis.Request(
-      requestUrl,
-      {
-        method: request.method,
-        headers,
-      },
-    );
+    const clerkRequest = new globalThis.Request(requestUrl, {
+      method: request.method,
+      headers,
+    });
 
     const requestState = await this.clerkClient
       .authenticateRequest(clerkRequest, {
@@ -108,29 +84,21 @@ export class ClerkAuthGuard implements CanActivate {
         acceptsToken: 'session_token',
       })
       .catch(() => {
-        throw new UnauthorizedException(
-          'Invalid or expired session',
-        );
+        throw new UnauthorizedException('Invalid or expired session');
       });
 
     if (!requestState.isAuthenticated) {
-      throw new UnauthorizedException(
-        'Invalid or expired session',
-      );
+      throw new UnauthorizedException('Invalid or expired session');
     }
 
     const auth = requestState.toAuth();
 
     if (!auth.userId || !auth.sessionId) {
-      throw new UnauthorizedException(
-        'Invalid or expired session',
-      );
+      throw new UnauthorizedException('Invalid or expired session');
     }
 
     if (auth.userId !== this.allowedUserId) {
-      throw new ForbiddenException(
-        'User is not authorized to access ADIX',
-      );
+      throw new ForbiddenException('User is not authorized to access ADIX');
     }
 
     request.authUser = {

@@ -1,4 +1,3 @@
-
 import {
   BadRequestException,
   ConflictException,
@@ -6,23 +5,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 
-import {
-  AcademicPeriodStatus,
-  Prisma,
-} from '../../generated/prisma/client';
+import { AcademicPeriodStatus, Prisma } from '../../generated/prisma/client';
 
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
-import {
-  parseDateOnly,
-  formatDateOnly,
-} from '../../common/utils/date.util';
+import { parseDateOnly, formatDateOnly } from '../../common/utils/date.util';
 
-import {
-  getPagination,
-  paginate,
-} from '../../common/utils/pagination.util';
+import { getPagination, paginate } from '../../common/utils/pagination.util';
 
 import {
   CreateAcademicPeriodDto,
@@ -43,10 +33,7 @@ const periodSelect = {
   updatedAt: true,
 } satisfies Prisma.AcademicPeriodSelect;
 
-const statusTransitions: Record<
-  AcademicPeriodStatus,
-  AcademicPeriodStatus[]
-> = {
+const statusTransitions: Record<AcademicPeriodStatus, AcademicPeriodStatus[]> = {
   PLANNED: ['ACTIVE'],
   ACTIVE: ['FINISHED'],
   FINISHED: ['CLOSED'],
@@ -114,10 +101,7 @@ export class AcademicPeriodsService {
           },
         },
 
-        orderBy: [
-          { startDate: 'desc' },
-          { id: 'desc' },
-        ],
+        orderBy: [{ startDate: 'desc' }, { id: 'desc' }],
       }),
 
       this.prisma.academicPeriod.count({
@@ -138,53 +122,39 @@ export class AcademicPeriodsService {
         status: true,
       },
 
-      orderBy: [
-        { startDate: 'desc' },
-        { id: 'desc' },
-      ],
+      orderBy: [{ startDate: 'desc' }, { id: 'desc' }],
     });
   }
 
   async findOne(id: number) {
-    const period =
-      await this.prisma.academicPeriod.findUnique({
-        where: { id },
+    const period = await this.prisma.academicPeriod.findUnique({
+      where: { id },
 
-        select: {
-          ...periodSelect,
+      select: {
+        ...periodSelect,
 
-          _count: {
-            select: {
-              cycles: true,
-              exams: true,
-              interested: true,
-            },
+        _count: {
+          select: {
+            cycles: true,
+            exams: true,
+            interested: true,
           },
         },
-      });
+      },
+    });
 
     if (!period) {
-      throw new NotFoundException(
-        'El periodo académico no existe.',
-      );
+      throw new NotFoundException('El periodo académico no existe.');
     }
 
     return period;
   }
 
-  async create(
-    dto: CreateAcademicPeriodDto,
-    userId: string,
-  ) {
+  async create(dto: CreateAcademicPeriodDto, userId: string) {
     const startDate = parseDateOnly(dto.startDate);
     const endDate = parseDateOnly(dto.endDate);
 
-    this.validatePeriod(
-      dto.code,
-      dto.year,
-      startDate,
-      endDate,
-    );
+    this.validatePeriod(dto.code, dto.year, startDate, endDate);
 
     return this.prisma.$transaction(async (tx) => {
       const period = await tx.academicPeriod.create({
@@ -194,8 +164,7 @@ export class AcademicPeriodsService {
           year: dto.year,
           startDate,
           endDate,
-          observations:
-            dto.observations?.trim() || null,
+          observations: dto.observations?.trim() || null,
           status: 'PLANNED',
         },
 
@@ -229,11 +198,7 @@ export class AcademicPeriodsService {
     });
   }
 
-  async update(
-    id: number,
-    dto: UpdateAcademicPeriodDto,
-    userId: string,
-  ) {
+  async update(id: number, dto: UpdateAcademicPeriodDto, userId: string) {
     return this.prisma.$transaction(
       async (tx) => {
         const current = await tx.academicPeriod.findUnique({
@@ -242,18 +207,11 @@ export class AcademicPeriodsService {
         });
 
         if (!current) {
-          throw new NotFoundException(
-            'El periodo académico no existe.',
-          );
+          throw new NotFoundException('El periodo académico no existe.');
         }
 
-        if (
-          current.status === 'FINISHED' ||
-          current.status === 'CLOSED'
-        ) {
-          throw new ConflictException(
-            'No se puede editar un periodo finalizado o cerrado.',
-          );
+        if (current.status === 'FINISHED' || current.status === 'CLOSED') {
+          throw new ConflictException('No se puede editar un periodo finalizado o cerrado.');
         }
 
         const code = dto.code ?? current.code;
@@ -261,26 +219,14 @@ export class AcademicPeriodsService {
         const year = dto.year ?? current.year;
 
         const startDate =
-          dto.startDate !== undefined
-            ? parseDateOnly(dto.startDate)
-            : current.startDate;
+          dto.startDate !== undefined ? parseDateOnly(dto.startDate) : current.startDate;
 
-        const endDate =
-          dto.endDate !== undefined
-            ? parseDateOnly(dto.endDate)
-            : current.endDate;
+        const endDate = dto.endDate !== undefined ? parseDateOnly(dto.endDate) : current.endDate;
 
         const observations =
-          dto.observations !== undefined
-            ? dto.observations?.trim() || null
-            : current.observations;
+          dto.observations !== undefined ? dto.observations?.trim() || null : current.observations;
 
-        this.validatePeriod(
-          code,
-          year,
-          startDate,
-          endDate,
-        );
+        this.validatePeriod(code, year, startDate, endDate);
 
         const previousData = {
           code: current.code,
@@ -300,10 +246,7 @@ export class AcademicPeriodsService {
           observations,
         };
 
-        if (
-          JSON.stringify(previousData) ===
-          JSON.stringify(newData)
-        ) {
+        if (JSON.stringify(previousData) === JSON.stringify(newData)) {
           return current;
         }
 
@@ -313,23 +256,21 @@ export class AcademicPeriodsService {
           previousData.endDate !== newData.endDate;
 
         if (calendarChanged) {
-          const related =
-            await tx.academicPeriod.findUniqueOrThrow({
-              where: { id },
+          const related = await tx.academicPeriod.findUniqueOrThrow({
+            where: { id },
 
-              select: {
-                _count: {
-                  select: {
-                    cycles: true,
-                    exams: true,
-                    calendarEvents: true,
-                  },
+            select: {
+              _count: {
+                select: {
+                  cycles: true,
+                  exams: true,
+                  calendarEvents: true,
                 },
               },
-            });
+            },
+          });
 
-          const { cycles, exams, calendarEvents } =
-            related._count;
+          const { cycles, exams, calendarEvents } = related._count;
 
           if (cycles || exams || calendarEvents) {
             throw new ConflictException(
@@ -375,11 +316,7 @@ export class AcademicPeriodsService {
     );
   }
 
-  async updateStatus(
-    id: number,
-    status: AcademicPeriodStatus,
-    userId: string,
-  ) {
+  async updateStatus(id: number, status: AcademicPeriodStatus, userId: string) {
     return this.prisma.$transaction(
       async (tx) => {
         const current = await tx.academicPeriod.findUnique({
@@ -388,27 +325,18 @@ export class AcademicPeriodsService {
         });
 
         if (!current) {
-          throw new NotFoundException(
-            'El periodo académico no existe.',
-          );
+          throw new NotFoundException('El periodo académico no existe.');
         }
 
         if (current.status === status) {
           return current;
         }
 
-        if (
-          !statusTransitions[current.status].includes(status)
-        ) {
-          throw new ConflictException(
-            'El cambio de estado solicitado no está permitido.',
-          );
+        if (!statusTransitions[current.status].includes(status)) {
+          throw new ConflictException('El cambio de estado solicitado no está permitido.');
         }
 
-        if (
-          status === 'FINISHED' ||
-          status === 'CLOSED'
-        ) {
+        if (status === 'FINISHED' || status === 'CLOSED') {
           const pendingCycle = await tx.cycle.findFirst({
             where: {
               academicPeriodId: id,
@@ -424,9 +352,7 @@ export class AcademicPeriodsService {
           });
 
           if (pendingCycle) {
-            throw new ConflictException(
-              'El periodo todavía tiene ciclos planificados o activos.',
-            );
+            throw new ConflictException('El periodo todavía tiene ciclos planificados o activos.');
           }
         }
 
@@ -440,10 +366,7 @@ export class AcademicPeriodsService {
           {
             module: 'ACADEMIC_PERIODS',
 
-            action:
-              status === 'CLOSED'
-                ? 'CLOSE'
-                : 'UPDATE',
+            action: status === 'CLOSED' ? 'CLOSE' : 'UPDATE',
 
             entity: 'academic_periods',
             entityId: id,
@@ -470,28 +393,17 @@ export class AcademicPeriodsService {
     );
   }
 
-  private validatePeriod(
-    code: string,
-    year: number,
-    startDate: Date,
-    endDate: Date,
-  ): void {
+  private validatePeriod(code: string, year: number, startDate: Date, endDate: Date): void {
     if (!code.startsWith(`${year}-`)) {
-      throw new BadRequestException(
-        'El código debe corresponder al año del periodo.',
-      );
+      throw new BadRequestException('El código debe corresponder al año del periodo.');
     }
 
     if (startDate.getUTCFullYear() !== year) {
-      throw new BadRequestException(
-        'La fecha de inicio debe corresponder al año del periodo.',
-      );
+      throw new BadRequestException('La fecha de inicio debe corresponder al año del periodo.');
     }
 
     if (endDate < startDate) {
-      throw new BadRequestException(
-        'La fecha de fin no puede ser anterior al inicio.',
-      );
+      throw new BadRequestException('La fecha de fin no puede ser anterior al inicio.');
     }
   }
 }

@@ -1,20 +1,8 @@
-
-import {
-  Body,
-  Controller,
-  Get,
-  Param,
-  ParseIntPipe,
-  Patch,
-  Post,
-  Query,
-} from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Query } from '@nestjs/common';
 
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
-import type {
-  AuthenticatedRequest,
-} from '../../common/guards/clerk-auth.guard';
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
 
 import { AcademicPeriodsService } from './academic-periods.service';
 
@@ -27,14 +15,10 @@ import {
 
 @Controller('academic-periods')
 export class AcademicPeriodsController {
-  constructor(
-    private readonly academicPeriodsService: AcademicPeriodsService,
-  ) {}
+  constructor(private readonly academicPeriodsService: AcademicPeriodsService) {}
 
   @Get()
-  findAll(
-    @Query() dto: QueryAcademicPeriodsDto,
-  ) {
+  findAll(@Query() dto: QueryAcademicPeriodsDto) {
     return this.academicPeriodsService.findAll(dto);
   }
 
@@ -44,9 +28,7 @@ export class AcademicPeriodsController {
   }
 
   @Get(':id')
-  findOne(
-    @Param('id', ParseIntPipe) id: number,
-  ) {
+  findOne(@Param('id', ParseIntPipe) id: number) {
     return this.academicPeriodsService.findOne(id);
   }
 
@@ -57,10 +39,7 @@ export class AcademicPeriodsController {
     @CurrentUser()
     user: NonNullable<AuthenticatedRequest['authUser']>,
   ) {
-    return this.academicPeriodsService.create(
-      dto,
-      user.userId,
-    );
+    return this.academicPeriodsService.create(dto, user.userId);
   }
 
   @Patch(':id')
@@ -72,11 +51,7 @@ export class AcademicPeriodsController {
     @CurrentUser()
     user: NonNullable<AuthenticatedRequest['authUser']>,
   ) {
-    return this.academicPeriodsService.update(
-      id,
-      dto,
-      user.userId,
-    );
+    return this.academicPeriodsService.update(id, dto, user.userId);
   }
 
   @Patch(':id/status')
@@ -88,10 +63,6 @@ export class AcademicPeriodsController {
     @CurrentUser()
     user: NonNullable<AuthenticatedRequest['authUser']>,
   ) {
-    return this.academicPeriodsService.updateStatus(
-      id,
-      dto.status,
-      user.userId,
-    );
+    return this.academicPeriodsService.updateStatus(id, dto.status, user.userId);
   }
 }

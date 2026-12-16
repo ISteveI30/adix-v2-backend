@@ -6,14 +6,9 @@ import { CreateAuditLogInput } from './audit.types';
 
 @Injectable()
 export class AuditService {
-  constructor(
-    private readonly prisma: PrismaService,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
-  async log(
-    input: CreateAuditLogInput,
-    transaction?: Prisma.TransactionClient,
-  ): Promise<void> {
+  async log(input: CreateAuditLogInput, transaction?: Prisma.TransactionClient): Promise<void> {
     const client = transaction ?? this.prisma;
 
     await client.auditLog.create({

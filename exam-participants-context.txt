@@ -1,0 +1,5767 @@
+﻿
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\students\students.controller.ts ==========
+
+import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Query } from '@nestjs/common';
+
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+
+import { StudentsService } from './students.service';
+
+import {
+  CreateStudentDto,
+  QueryStudentsDto,
+  StudentDto,
+  UpdateStudentGuardiansDto,
+  UpdateStudentStatusDto,
+} from './dto/student.dto';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('students')
+export class StudentsController {
+  constructor(private readonly studentsService: StudentsService) {}
+
+  @Get()
+  findAll(@Query() dto: QueryStudentsDto) {
+    return this.studentsService.findAll(dto);
+  }
+
+  @Get(':id')
+  findOne(@Param('id', ParseIntPipe) id: number) {
+    return this.studentsService.findOne(id);
+  }
+
+  @Post()
+  create(@Body() dto: CreateStudentDto, @CurrentUser() user: User) {
+    return this.studentsService.create(dto, user.userId);
+  }
+
+  @Patch(':id')
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: StudentDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.studentsService.update(id, dto, user.userId);
+  }
+
+  @Patch(':id/status')
+  updateStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateStudentStatusDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.studentsService.updateStatus(id, dto.isActive, user.userId);
+  }
+
+  @Get(':id/guardians')
+  findGuardians(@Param('id', ParseIntPipe) id: number) {
+    return this.studentsService.findGuardians(id);
+  }
+
+  @Patch(':id/guardians')
+  updateGuardians(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateStudentGuardiansDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.studentsService.updateGuardians(id, dto.guardians, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\students\students.module.ts ==========
+
+import { Module } from '@nestjs/common';
+
+import { GuardiansModule } from '../guardians/guardians.module';
+
+import { StudentsController } from './students.controller';
+import { StudentsService } from './students.service';
+
+@Module({
+  imports: [GuardiansModule],
+  controllers: [StudentsController],
+  providers: [StudentsService],
+  exports: [StudentsService],
+})
+export class StudentsModule {}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\students\students.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { parseDateOnly, formatDateOnly } from '../../common/utils/date.util';
+
+import { getPagination, paginate } from '../../common/utils/pagination.util';
+
+import { GuardiansService } from '../guardians/guardians.service';
+
+import {
+  CreateStudentDto,
+  QueryStudentsDto,
+  StudentDto,
+  StudentGuardianDto,
+} from './dto/student.dto';
+
+const studentSelect = {
+  id: true,
+  code: true,
+  firstNames: true,
+  lastNames: true,
+  dni: true,
+  birthDate: true,
+  phone: true,
+  email: true,
+  address: true,
+  school: true,
+  observations: true,
+  isActive: true,
+} satisfies Prisma.StudentSelect;
+
+const relationshipSelect = {
+  id: true,
+  guardianId: true,
+  relationship: true,
+  isPrimary: true,
+
+  guardian: {
+    select: {
+      id: true,
+      firstNames: true,
+      lastNames: true,
+      dni: true,
+      phone: true,
+      alternativePhone: true,
+      email: true,
+      address: true,
+      observations: true,
+      isActive: true,
+    },
+  },
+} satisfies Prisma.StudentGuardianSelect;
+
+function studentData(dto: StudentDto) {
+  const birthDate = dto.birthDate ? parseDateOnly(dto.birthDate) : null;
+
+  const today = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Lima',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+
+  if (birthDate && formatDateOnly(birthDate) > today) {
+    throw new BadRequestException('La fecha de nacimiento no puede ser futura.');
+  }
+
+  return {
+    firstNames: dto.firstNames.trim(),
+    lastNames: dto.lastNames.trim(),
+    dni: dto.dni?.trim() || null,
+    birthDate,
+    phone: dto.phone?.trim() || null,
+    email: dto.email?.trim().toLowerCase() || null,
+    address: dto.address?.trim() || null,
+    school: dto.school?.trim() || null,
+    observations: dto.observations?.trim() || null,
+  };
+}
+
+@Injectable()
+export class StudentsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+    private readonly guardiansService: GuardiansService,
+  ) {}
+
+  async findAll(dto: QueryStudentsDto) {
+    const { page, limit, skip, take } = getPagination(dto);
+
+    const terms = dto.search?.trim().split(/\s+/).filter(Boolean);
+
+    const where: Prisma.StudentWhereInput = {
+      isActive: dto.isActive,
+
+      ...(terms?.length && {
+        AND: terms.map((term) => ({
+          OR: [
+            {
+              code: {
+                contains: term,
+                mode: 'insensitive' as const,
+              },
+            },
+            {
+              firstNames: {
+                contains: term,
+                mode: 'insensitive' as const,
+              },
+            },
+            {
+              lastNames: {
+                contains: term,
+                mode: 'insensitive' as const,
+              },
+            },
+            {
+              dni: {
+                contains: term,
+              },
+            },
+            {
+              phone: {
+                contains: term,
+              },
+            },
+          ],
+        })),
+      }),
+    };
+
+    const [data, total] = await Promise.all([
+      this.prisma.student.findMany({
+        where,
+        skip,
+        take,
+
+        select: {
+          id: true,
+          code: true,
+          firstNames: true,
+          lastNames: true,
+          dni: true,
+          phone: true,
+          isActive: true,
+        },
+
+        orderBy: [{ lastNames: 'asc' }, { firstNames: 'asc' }, { id: 'asc' }],
+      }),
+
+      this.prisma.student.count({
+        where,
+      }),
+    ]);
+
+    return paginate(data, total, page, limit);
+  }
+
+  async findOne(id: number) {
+    const student = await this.prisma.student.findUnique({
+      where: {
+        id,
+      },
+
+      select: {
+        ...studentSelect,
+
+        guardians: {
+          select: relationshipSelect,
+
+          orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+        },
+
+        _count: {
+          select: {
+            enrollments: true,
+          },
+        },
+      },
+    });
+
+    if (!student) {
+      throw new NotFoundException('El estudiante no existe.');
+    }
+
+    return student;
+  }
+
+  async create(dto: CreateStudentDto, userId: string) {
+    return this.prisma.$transaction((tx) => this.createInTransaction(tx, dto, userId), {
+      isolationLevel: 'Serializable',
+    });
+  }
+
+  async createInTransaction(tx: Prisma.TransactionClient, dto: CreateStudentDto, userId: string) {
+    const data = studentData(dto);
+    const guardians = dto.guardians ?? [];
+
+    this.validateGuardianInputs(guardians);
+
+    await this.validateDni(tx, data.dni);
+
+    const setting = await tx.setting.findUnique({
+      where: {
+        key: 'student_code_prefix',
+      },
+
+      select: {
+        value: true,
+      },
+    });
+
+    const prefix = setting?.value;
+
+    if (typeof prefix !== 'string' || !/^[A-Z0-9]{1,8}$/.test(prefix)) {
+      throw new InternalServerErrorException(
+        'El prefijo de estudiante no está configurado correctamente.',
+      );
+    }
+
+    const [sequence] = await tx.$queryRaw<{ id: number }[]>`
+      SELECT nextval(
+        pg_get_serial_sequence('students', 'id')
+      )::integer AS id
+    `;
+
+    if (!sequence) {
+      throw new InternalServerErrorException('No se pudo generar el código del estudiante.');
+    }
+
+    const id = sequence.id;
+    const code = `${prefix}${String(id).padStart(6, '0')}`;
+
+    const student = await tx.student.create({
+      data: {
+        id,
+        code,
+        ...data,
+      },
+
+      select: studentSelect,
+    });
+
+    await this.auditService.log(
+      {
+        module: 'STUDENTS',
+        action: 'CREATE',
+        entity: 'students',
+        entityId: student.id,
+
+        newData: {
+          code: student.code,
+        },
+
+        performedBy: userId,
+      },
+      tx,
+    );
+
+    if (guardians.length > 0) {
+      await this.syncGuardians(tx, student.id, guardians, userId);
+    }
+
+    return tx.student.findUniqueOrThrow({
+      where: {
+        id: student.id,
+      },
+
+      select: {
+        ...studentSelect,
+
+        guardians: {
+          select: relationshipSelect,
+
+          orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+        },
+
+        _count: {
+          select: {
+            enrollments: true,
+          },
+        },
+      },
+    });
+  }
+
+  async update(id: number, dto: StudentDto, userId: string) {
+    const data = studentData(dto);
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const current = await tx.student.findUnique({
+          where: {
+            id,
+          },
+
+          select: studentSelect,
+        });
+
+        if (!current) {
+          throw new NotFoundException('El estudiante no existe.');
+        }
+
+        if (data.dni !== current.dni) {
+          await this.validateDni(tx, data.dni, id);
+        }
+
+        const changedFields = (Object.keys(data) as (keyof typeof data)[]).filter((key) => {
+          if (key === 'birthDate') {
+            return data.birthDate?.getTime() !== current.birthDate?.getTime();
+          }
+
+          return data[key] !== current[key];
+        });
+
+        if (changedFields.length === 0) {
+          return current;
+        }
+
+        const saved = await tx.student.update({
+          where: {
+            id,
+          },
+
+          data,
+          select: studentSelect,
+        });
+
+        await this.auditService.log(
+          {
+            module: 'STUDENTS',
+            action: 'UPDATE',
+            entity: 'students',
+            entityId: id,
+
+            newData: {
+              changedFields,
+            },
+
+            description: 'Actualización de datos personales.',
+            performedBy: userId,
+          },
+          tx,
+        );
+
+        return saved;
+      },
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  async updateStatus(id: number, isActive: boolean, userId: string) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const current = await tx.student.findUnique({
+          where: {
+            id,
+          },
+
+          select: studentSelect,
+        });
+
+        if (!current) {
+          throw new NotFoundException('El estudiante no existe.');
+        }
+
+        if (current.isActive === isActive) {
+          return current;
+        }
+
+        if (!isActive) {
+          const enrollment = await tx.enrollment.findFirst({
+            where: {
+              studentId: id,
+              status: 'ACTIVE',
+            },
+
+            select: {
+              id: true,
+            },
+          });
+
+          if (enrollment) {
+            throw new ConflictException('El estudiante tiene una matrícula activa.');
+          }
+        }
+
+        if (isActive) {
+          const inactiveGuardian = await tx.studentGuardian.findFirst({
+            where: {
+              studentId: id,
+
+              guardian: {
+                isActive: false,
+              },
+            },
+
+            select: {
+              id: true,
+            },
+          });
+
+          if (inactiveGuardian) {
+            throw new ConflictException(
+              'El estudiante tiene apoderados inactivos. Actualiza sus relaciones familiares o reactiva los apoderados.',
+            );
+          }
+        }
+
+        const saved = await tx.student.update({
+          where: {
+            id,
+          },
+
+          data: {
+            isActive,
+          },
+
+          select: studentSelect,
+        });
+
+        await this.auditService.log(
+          {
+            module: 'STUDENTS',
+            action: isActive ? 'RESTORE' : 'ARCHIVE',
+            entity: 'students',
+            entityId: id,
+
+            previousData: {
+              isActive: current.isActive,
+            },
+
+            newData: {
+              isActive,
+            },
+
+            performedBy: userId,
+          },
+          tx,
+        );
+
+        return saved;
+      },
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  async findGuardians(studentId: number) {
+    const student = await this.prisma.student.findUnique({
+      where: {
+        id: studentId,
+      },
+
+      select: {
+        id: true,
+      },
+    });
+
+    if (!student) {
+      throw new NotFoundException('El estudiante no existe.');
+    }
+
+    return this.prisma.studentGuardian.findMany({
+      where: {
+        studentId,
+      },
+
+      select: relationshipSelect,
+
+      orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+    });
+  }
+
+  async updateGuardians(studentId: number, guardians: StudentGuardianDto[], userId: string) {
+    this.validateGuardianInputs(guardians);
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const student = await tx.student.findUnique({
+          where: {
+            id: studentId,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        if (!student) {
+          throw new NotFoundException('El estudiante no existe.');
+        }
+
+        await this.syncGuardians(tx, studentId, guardians, userId);
+
+        return tx.studentGuardian.findMany({
+          where: {
+            studentId,
+          },
+
+          select: relationshipSelect,
+
+          orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+        });
+      },
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  private async validateDni(tx: Prisma.TransactionClient, dni: string | null, studentId?: number) {
+    if (!dni) return;
+
+    const existing = await tx.student.findUnique({
+      where: {
+        dni,
+      },
+
+      select: {
+        id: true,
+      },
+    });
+
+    if (existing && existing.id !== studentId) {
+      throw new ConflictException('Ya existe un estudiante con este DNI.');
+    }
+  }
+
+  private validateGuardianInputs(guardians: StudentGuardianDto[]) {
+    const primaryCount = guardians.filter((guardian) => guardian.isPrimary === true).length;
+
+    if (primaryCount > 1) {
+      throw new BadRequestException('Solo puede existir un apoderado principal.');
+    }
+
+    const ids = new Set<number>();
+    const dnis = new Set<string>();
+
+    for (const item of guardians) {
+      const hasId = item.guardianId != null;
+      const hasData = item.guardian != null;
+
+      if (hasId === hasData) {
+        throw new BadRequestException('Selecciona un apoderado existente o registra uno nuevo.');
+      }
+
+      if (item.guardianId != null) {
+        if (ids.has(item.guardianId)) {
+          throw new BadRequestException('No se puede repetir un mismo apoderado.');
+        }
+
+        ids.add(item.guardianId);
+      }
+
+      const dni = item.guardian?.dni;
+
+      if (dni) {
+        if (dnis.has(dni)) {
+          throw new BadRequestException('No se puede repetir el DNI de un apoderado.');
+        }
+
+        dnis.add(dni);
+      }
+    }
+  }
+
+  private async syncGuardians(
+    tx: Prisma.TransactionClient,
+    studentId: number,
+    inputs: StudentGuardianDto[],
+    userId: string,
+  ) {
+    const current = await tx.studentGuardian.findMany({
+      where: {
+        studentId,
+      },
+
+      select: {
+        guardianId: true,
+        relationship: true,
+        isPrimary: true,
+      },
+
+      orderBy: {
+        guardianId: 'asc',
+      },
+    });
+
+    const previousRelationships = current.map((item) => ({
+      ...item,
+    }));
+
+    const existingIds = inputs.flatMap((item) =>
+      item.guardianId != null ? [item.guardianId] : [],
+    );
+
+    const existingGuardians = existingIds.length
+      ? await tx.guardian.findMany({
+          where: {
+            id: {
+              in: existingIds,
+            },
+          },
+
+          select: {
+            id: true,
+            isActive: true,
+          },
+        })
+      : [];
+
+    const guardiansById = new Map(existingGuardians.map((guardian) => [guardian.id, guardian]));
+
+    const currentById = new Map(current.map((item) => [item.guardianId, item]));
+
+    for (const id of existingIds) {
+      const guardian = guardiansById.get(id);
+
+      if (!guardian) {
+        throw new NotFoundException('Uno de los apoderados no existe.');
+      }
+
+      if (!guardian.isActive && !currentById.has(id)) {
+        throw new ConflictException('No se puede asociar un apoderado inactivo.');
+      }
+    }
+
+    const desired: typeof current = [];
+
+    for (const item of inputs) {
+      let guardianId = item.guardianId;
+
+      if (guardianId == null && item.guardian) {
+        const guardian = await this.guardiansService.createInTransaction(tx, item.guardian, userId);
+
+        guardianId = guardian.id;
+      }
+
+      if (guardianId == null) {
+        throw new BadRequestException('El apoderado no es válido.');
+      }
+
+      desired.push({
+        guardianId,
+        relationship: item.relationship,
+        isPrimary: item.isPrimary ?? false,
+      });
+    }
+
+    desired.sort((a, b) => a.guardianId - b.guardianId);
+
+    if (JSON.stringify(current) === JSON.stringify(desired)) {
+      return;
+    }
+
+    const desiredIds = new Set(desired.map((item) => item.guardianId));
+
+    const removedIds = current
+      .filter((item) => !desiredIds.has(item.guardianId))
+      .map((item) => item.guardianId);
+
+    if (removedIds.length > 0) {
+      await tx.studentGuardian.deleteMany({
+        where: {
+          studentId,
+
+          guardianId: {
+            in: removedIds,
+          },
+        },
+      });
+    }
+
+    const previousPrimary = current.find((item) => item.isPrimary);
+
+    const nextPrimary = desired.find((item) => item.isPrimary);
+
+    if (
+      previousPrimary &&
+      previousPrimary.guardianId !== nextPrimary?.guardianId &&
+      desiredIds.has(previousPrimary.guardianId)
+    ) {
+      await tx.studentGuardian.update({
+        where: {
+          studentId_guardianId: {
+            studentId,
+            guardianId: previousPrimary.guardianId,
+          },
+        },
+
+        data: {
+          isPrimary: false,
+        },
+      });
+
+      previousPrimary.isPrimary = false;
+    }
+
+    const newRelationships: typeof current = [];
+
+    for (const item of desired) {
+      const previous = currentById.get(item.guardianId);
+
+      if (!previous) {
+        newRelationships.push(item);
+        continue;
+      }
+
+      if (previous.relationship === item.relationship && previous.isPrimary === item.isPrimary) {
+        continue;
+      }
+
+      await tx.studentGuardian.update({
+        where: {
+          studentId_guardianId: {
+            studentId,
+            guardianId: item.guardianId,
+          },
+        },
+
+        data: {
+          relationship: item.relationship,
+          isPrimary: item.isPrimary,
+        },
+      });
+    }
+
+    if (newRelationships.length > 0) {
+      await tx.studentGuardian.createMany({
+        data: newRelationships.map((item) => ({
+          studentId,
+          ...item,
+        })),
+      });
+    }
+
+    await this.auditService.log(
+      {
+        module: 'STUDENTS',
+        action: 'UPDATE',
+        entity: 'student_guardians',
+        entityId: studentId,
+
+        previousData: {
+          guardians: previousRelationships,
+        },
+
+        newData: {
+          guardians: desired,
+        },
+
+        description: 'Actualización de relaciones familiares.',
+        performedBy: userId,
+      },
+      tx,
+    );
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\students\dto\student.dto.ts ==========
+
+import { Transform, Type } from 'class-transformer';
+
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsBoolean,
+  IsEmail,
+  IsEnum,
+  IsInt,
+  IsNotEmpty,
+  IsObject,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  Min,
+  ValidateIf,
+  ValidateNested,
+} from 'class-validator';
+
+import { GuardianRelationship } from '../../../generated/prisma/client';
+
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+import { GuardianDto } from '../../guardians/dto/guardian.dto';
+
+export class QueryStudentsDto extends PaginationDto {
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) => {
+    if (value === 'true') return true;
+    if (value === 'false') return false;
+    return value;
+  })
+  @IsBoolean()
+  isActive?: boolean;
+}
+
+export class StudentDto {
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  firstNames!: string;
+
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  lastNames!: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{8}$/, {
+    message: 'El DNI debe contener 8 dígitos.',
+  })
+  dni?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  birthDate?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  phone?: string | null;
+
+  @IsOptional()
+  @IsEmail()
+  @MaxLength(150)
+  email?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  address?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  school?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  observations?: string | null;
+}
+
+export class StudentGuardianDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  guardianId?: number;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => GuardianDto)
+  guardian?: GuardianDto;
+
+  @IsEnum(GuardianRelationship)
+  relationship!: GuardianRelationship;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsBoolean()
+  isPrimary?: boolean;
+}
+
+export class CreateStudentDto extends StudentDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => StudentGuardianDto)
+  guardians?: StudentGuardianDto[];
+}
+
+export class UpdateStudentGuardiansDto {
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => StudentGuardianDto)
+  guardians!: StudentGuardianDto[];
+}
+
+export class UpdateStudentStatusDto {
+  @IsBoolean()
+  isActive!: boolean;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollment-balances.controller.ts ==========
+
+import { Controller, Get, Param, ParseIntPipe } from '@nestjs/common';
+
+import { EnrollmentBalancesService } from './enrollment-balances.service';
+
+@Controller('enrollments')
+export class EnrollmentBalancesController {
+  constructor(private readonly balancesService: EnrollmentBalancesService) {}
+
+  @Get(':id/balances')
+  findBalances(
+    @Param('id', ParseIntPipe)
+    id: number,
+  ) {
+    return this.balancesService.findBalances(id);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollment-balances.service.ts ==========
+
+import { Injectable, NotFoundException } from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+
+import { getReceivableBalances } from '../../common/utils/receivable-balance.util';
+
+@Injectable()
+export class EnrollmentBalancesService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async findBalances(id: number) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const enrollment = await tx.enrollment.findUnique({
+          where: { id },
+
+          select: {
+            id: true,
+            studentId: true,
+            tuitionAmount: true,
+            discountAmount: true,
+            cardAmount: true,
+            status: true,
+          },
+        });
+
+        if (!enrollment) {
+          throw new NotFoundException('La matrícula no existe.');
+        }
+
+        const [balances, receivables] = await Promise.all([
+          getReceivableBalances(tx, enrollment.studentId, enrollment.id),
+
+          tx.accountReceivable.findMany({
+            where: {
+              enrollmentId: id,
+            },
+
+            select: {
+              id: true,
+              description: true,
+              installmentNumber: true,
+              dueDate: true,
+            },
+
+            orderBy: [{ dueDate: 'asc' }, { installmentNumber: 'asc' }, { id: 'asc' }],
+          }),
+        ]);
+
+        const balancesById = new Map(balances.map((item) => [item.id, item]));
+
+        let originalAmount = new Prisma.Decimal(0);
+
+        let netAdjustments = new Prisma.Decimal(0);
+
+        let netPaid = new Prisma.Decimal(0);
+
+        let balance = new Prisma.Decimal(0);
+
+        let pendingAmount = new Prisma.Decimal(0);
+
+        let tuitionPaid = new Prisma.Decimal(0);
+
+        let tuitionPending = new Prisma.Decimal(0);
+
+        let hasInconsistencies = false;
+
+        for (const item of balances) {
+          originalAmount = originalAmount.plus(item.amount);
+
+          netAdjustments = netAdjustments.plus(item.netAdjustments);
+
+          netPaid = netPaid.plus(item.netPaid);
+
+          balance = balance.plus(item.balance);
+
+          if (item.balance.lt(0)) {
+            hasInconsistencies = true;
+          }
+
+          if (item.netPaid.lt(0) || item.adjustedAmount.lt(0)) {
+            hasInconsistencies = true;
+          }
+
+          if (item.status !== 'ACTIVE' && !item.balance.isZero()) {
+            hasInconsistencies = true;
+          }
+
+          if (item.status === 'ACTIVE' && item.balance.gt(0)) {
+            pendingAmount = pendingAmount.plus(item.balance);
+          }
+
+          if (item.concept === 'TUITION') {
+            tuitionPaid = tuitionPaid.plus(item.netPaid);
+
+            if (item.status === 'ACTIVE' && item.balance.gt(0)) {
+              tuitionPending = tuitionPending.plus(item.balance);
+            }
+          }
+        }
+
+        const items = receivables.map((receivable) => {
+          const item = balancesById.get(receivable.id);
+
+          if (!item) {
+            throw new Error('No se pudo conciliar una obligación.');
+          }
+
+          return {
+            ...receivable,
+
+            concept: item.concept,
+            status: item.status,
+
+            amount: item.amount.toFixed(2),
+
+            netAdjustments: item.netAdjustments.toFixed(2),
+
+            adjustedAmount: item.adjustedAmount.toFixed(2),
+
+            netPaid: item.netPaid.toFixed(2),
+
+            balance: item.balance.toFixed(2),
+
+            hasPayments: item.hasPayments,
+
+            hasAdjustments: item.hasAdjustments,
+          };
+        });
+
+        return {
+          enrollmentId: enrollment.id,
+          studentId: enrollment.studentId,
+          status: enrollment.status,
+
+          totals: {
+            contractedAmount: enrollment.tuitionAmount
+              .minus(enrollment.discountAmount)
+              .plus(enrollment.cardAmount)
+              .toFixed(2),
+
+            originalAmount: originalAmount.toFixed(2),
+
+            netAdjustments: netAdjustments.toFixed(2),
+
+            adjustedAmount: originalAmount.plus(netAdjustments).toFixed(2),
+
+            netPaid: netPaid.toFixed(2),
+
+            balance: balance.toFixed(2),
+
+            pendingAmount: pendingAmount.toFixed(2),
+
+            tuitionPaid: tuitionPaid.toFixed(2),
+
+            tuitionPending: tuitionPending.toFixed(2),
+
+            hasInconsistencies,
+          },
+
+          items,
+        };
+      },
+
+      {
+        isolationLevel: 'RepeatableRead',
+      },
+    );
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollment-financial.controller.ts ==========
+
+import { Body, Controller, Param, ParseIntPipe, Post } from '@nestjs/common';
+
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+
+import { EnrollmentFinancialService } from './enrollment-financial.service';
+
+import { TransferEnrollmentDto, RenegotiateEnrollmentDto } from './dto/enrollment-financial.dto';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('enrollments')
+export class EnrollmentFinancialController {
+  constructor(private readonly enrollmentFinancialService: EnrollmentFinancialService) {}
+
+  @Post(':id/transfer')
+  transfer(
+    @Param('id', ParseIntPipe)
+    id: number,
+
+    @Body()
+    dto: TransferEnrollmentDto,
+
+    @CurrentUser()
+    user: User,
+  ) {
+    return this.enrollmentFinancialService.transfer(id, dto, user.userId);
+  }
+
+  @Post(':id/renegotiate')
+  renegotiate(
+    @Param('id', ParseIntPipe)
+    id: number,
+
+    @Body()
+    dto: RenegotiateEnrollmentDto,
+
+    @CurrentUser()
+    user: User,
+  ) {
+    return this.enrollmentFinancialService.renegotiate(id, dto, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollment-financial.service.ts ==========
+
+import { randomUUID } from 'node:crypto';
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { todayDateOnly, parseDateOnly, formatDateOnly } from '../../common/utils/date.util';
+
+import { getReceivableBalances } from '../../common/utils/receivable-balance.util';
+
+import { CreateEnrollmentDto, EnrollmentInstallmentDto } from './dto/enrollment.dto';
+
+import { TransferEnrollmentDto, RenegotiateEnrollmentDto } from './dto/enrollment-financial.dto';
+
+@Injectable()
+export class EnrollmentFinancialService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  async transfer(id: number, dto: TransferEnrollmentDto, userId: string) {
+    const today = todayDateOnly();
+    const operationCode = randomUUID();
+
+    const target = dto.enrollment;
+    const reason = dto.reason.trim();
+
+    if (!reason) {
+      throw new BadRequestException('Ingresa el motivo del traslado.');
+    }
+
+    const amounts = this.validateAmounts(target.tuitionAmount, target.discountAmount);
+
+    const cardAmount = new Prisma.Decimal(target.cardAmount);
+
+    if (cardAmount.lt(0)) {
+      throw new BadRequestException('El importe del carnet no puede ser negativo.');
+    }
+
+    const installments = this.prepareInstallments(target.installments, amounts.netTuition, today);
+
+    const startDate = parseDateOnly(target.startDate);
+
+    const endDate = parseDateOnly(target.endDate);
+
+    const cardDueDate = target.cardDueDate ? parseDateOnly(target.cardDueDate) : today;
+
+    if (cardAmount.gt(0) && cardDueDate < today) {
+      throw new BadRequestException('El vencimiento del carnet no puede ser anterior al traslado.');
+    }
+
+    if (startDate < today || startDate > endDate) {
+      throw new BadRequestException('Las fechas de la nueva matrícula no son válidas.');
+    }
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const current = await this.getActiveEnrollment(tx, id);
+
+        if (current.studentId !== target.studentId) {
+          throw new BadRequestException('El traslado debe conservar el mismo estudiante.');
+        }
+
+        if (current.cycleId === target.cycleId) {
+          throw new BadRequestException('Selecciona un ciclo diferente.');
+        }
+
+        if (today < current.enrollmentDate || today > current.endDate) {
+          throw new ConflictException('La matrícula de origen no se encuentra vigente.');
+        }
+
+        const financial = await this.getTuitionFinancialData(tx, current);
+
+        const credit = financial.netPaid;
+
+        if (credit.gt(amounts.netTuition)) {
+          throw new ConflictException(
+            'El crédito disponible supera el costo de la nueva enseñanza.',
+          );
+        }
+
+        const academic = await this.validateTargetAcademicData(
+          tx,
+          target,
+          startDate,
+          endDate,
+          today,
+        );
+
+        const pending = financial.balances.filter(
+          (item) => item.status === 'ACTIVE' && item.balance.gt(0),
+        );
+
+        if (pending.length > 0) {
+          await tx.receivableAdjustment.createMany({
+            data: pending.map((item) => ({
+              accountReceivableId: item.id,
+              operationCode,
+              type: 'TRANSFER_OUT',
+              amount: item.balance,
+              reason,
+              performedBy: userId,
+            })),
+          });
+        }
+
+        await tx.accountReceivable.updateMany({
+          where: {
+            enrollmentId: current.id,
+            concept: 'TUITION',
+            status: 'ACTIVE',
+          },
+
+          data: {
+            status: 'TRANSFERRED',
+          },
+        });
+
+        // Cerrar primero la matrícula anterior
+        // para respetar el índice único parcial.
+        await tx.enrollment.update({
+          where: {
+            id: current.id,
+          },
+
+          data: {
+            status: 'TRANSFERRED',
+            closedDate: today,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        const enrollment = await tx.enrollment.create({
+          data: {
+            studentId: current.studentId,
+            cycleId: target.cycleId,
+
+            ...academic,
+
+            enrollmentDate: today,
+            startDate,
+            endDate,
+
+            tuitionAmount: amounts.tuitionAmount,
+
+            discountAmount: amounts.discountAmount,
+
+            cardAmount,
+
+            status: 'ACTIVE',
+          },
+
+          select: {
+            id: true,
+            studentId: true,
+            cycleId: true,
+            status: true,
+          },
+        });
+
+        const receivables = installments.map((item) => ({
+          studentId: current.studentId,
+          enrollmentId: enrollment.id,
+
+          concept: 'TUITION' as const,
+
+          description: `Cuota ${item.installmentNumber}`,
+
+          installmentNumber: item.installmentNumber,
+
+          amount: item.amount,
+          dueDate: item.dueDate,
+
+          status: 'ACTIVE' as const,
+        }));
+
+        const created =
+          receivables.length > 0
+            ? await tx.accountReceivable.createManyAndReturn({
+                data: receivables,
+
+                select: {
+                  id: true,
+                  amount: true,
+                  installmentNumber: true,
+                },
+              })
+            : [];
+
+        created.sort((a, b) => (a.installmentNumber ?? 0) - (b.installmentNumber ?? 0));
+
+        let remainingCredit = credit;
+
+        const creditAdjustments: Prisma.ReceivableAdjustmentCreateManyInput[] = [];
+
+        for (const item of created) {
+          if (remainingCredit.isZero()) {
+            break;
+          }
+
+          const applied = Prisma.Decimal.min(remainingCredit, item.amount);
+
+          if (applied.gt(0)) {
+            creditAdjustments.push({
+              accountReceivableId: item.id,
+              operationCode,
+
+              type: 'TRANSFER_IN',
+              amount: applied,
+
+              reason,
+              performedBy: userId,
+            });
+          }
+
+          remainingCredit = remainingCredit.minus(applied);
+        }
+
+        if (!remainingCredit.isZero()) {
+          throw new ConflictException('No se pudo distribuir todo el crédito.');
+        }
+
+        if (creditAdjustments.length > 0) {
+          await tx.receivableAdjustment.createMany({
+            data: creditAdjustments,
+          });
+        }
+
+        if (cardAmount.gt(0)) {
+          await tx.accountReceivable.create({
+            data: {
+              studentId: current.studentId,
+              enrollmentId: enrollment.id,
+              concept: 'CARD',
+              description: 'Carnet de estudiante',
+              installmentNumber: null,
+              amount: cardAmount,
+              dueDate: cardDueDate,
+              status: 'ACTIVE',
+            },
+
+            select: {
+              id: true,
+            },
+          });
+        }
+
+        const previousData = {
+          status: current.status,
+          cycleId: current.cycleId,
+
+          tuitionAmount: current.tuitionAmount.toFixed(2),
+
+          discountAmount: current.discountAmount.toFixed(2),
+
+          netPaid: credit.toFixed(2),
+
+          pendingBalance: financial.balance.toFixed(2),
+        };
+
+        const newData = {
+          status: 'TRANSFERRED',
+          targetEnrollmentId: enrollment.id,
+
+          targetCycleId: enrollment.cycleId,
+
+          closedDate: formatDateOnly(today),
+
+          operationCode,
+
+          transferredCredit: credit.toFixed(2),
+
+          previousBalanceClosed: financial.balance.toFixed(2),
+
+          newNetTuition: amounts.netTuition.toFixed(2),
+
+          newTuitionBalance: amounts.netTuition.minus(credit).toFixed(2),
+
+          newCardAmount: cardAmount.toFixed(2),
+
+          installments: installments.map((item) => ({
+            installmentNumber: item.installmentNumber,
+
+            amount: item.amount.toFixed(2),
+
+            dueDate: formatDateOnly(item.dueDate),
+          })),
+        };
+
+        await tx.enrollmentHistory.createMany({
+          data: [
+            {
+              enrollmentId: current.id,
+
+              targetEnrollmentId: enrollment.id,
+
+              action: 'TRANSFERRED',
+
+              previousData,
+              newData,
+              reason,
+              performedBy: userId,
+            },
+            {
+              enrollmentId: enrollment.id,
+
+              action: 'CREATED',
+
+              newData: {
+                ...newData,
+
+                status: 'ACTIVE',
+
+                sourceEnrollmentId: current.id,
+
+                startDate: formatDateOnly(startDate),
+
+                endDate: formatDateOnly(endDate),
+              },
+
+              reason,
+              performedBy: userId,
+            },
+          ],
+        });
+
+        await this.auditService.log(
+          {
+            module: 'ENROLLMENTS',
+            action: 'TRANSFER',
+            entity: 'enrollments',
+
+            entityId: current.id,
+
+            previousData,
+            newData,
+
+            description: reason,
+
+            performedBy: userId,
+          },
+          tx,
+        );
+
+        return {
+          sourceEnrollmentId: current.id,
+
+          targetEnrollmentId: enrollment.id,
+
+          studentId: current.studentId,
+
+          operationCode,
+
+          transferredCredit: credit.toFixed(2),
+
+          previousBalanceClosed: financial.balance.toFixed(2),
+
+          newTuitionBalance: amounts.netTuition.minus(credit).toFixed(2),
+
+          newCardAmount: cardAmount.toFixed(2),
+
+          newEnrollmentBalance: amounts.netTuition.minus(credit).plus(cardAmount).toFixed(2),
+        };
+      },
+
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  async renegotiate(id: number, dto: RenegotiateEnrollmentDto, userId: string) {
+    const today = todayDateOnly();
+    const operationCode = randomUUID();
+    const reason = dto.reason.trim();
+
+    if (!reason) {
+      throw new BadRequestException('Ingresa el motivo de la renegociación.');
+    }
+
+    const amounts = this.validateAmounts(dto.tuitionAmount, dto.discountAmount);
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const current = await this.getActiveEnrollment(tx, id);
+
+        const financial = await this.getTuitionFinancialData(tx, current);
+
+        if (amounts.netTuition.lt(financial.netPaid)) {
+          throw new ConflictException('El nuevo costo no puede ser inferior al importe ya pagado.');
+        }
+
+        const newBalance = amounts.netTuition.minus(financial.netPaid);
+
+        const installments = this.prepareInstallments(dto.installments, newBalance, today);
+
+        const pending = financial.balances.filter(
+          (item) => item.status === 'ACTIVE' && item.balance.gt(0),
+        );
+
+        if (pending.length > 0) {
+          await tx.receivableAdjustment.createMany({
+            data: pending.map((item) => ({
+              accountReceivableId: item.id,
+              operationCode,
+              type: 'RESTRUCTURE_OUT',
+
+              amount: item.balance,
+
+              reason,
+              performedBy: userId,
+            })),
+          });
+
+          await tx.accountReceivable.updateMany({
+            where: {
+              id: {
+                in: pending.map((item) => item.id),
+              },
+
+              enrollmentId: id,
+              status: 'ACTIVE',
+            },
+
+            data: {
+              status: 'RESTRUCTURED',
+            },
+          });
+        }
+
+        const lastInstallment = await tx.accountReceivable.aggregate({
+          where: {
+            enrollmentId: id,
+            concept: 'TUITION',
+          },
+
+          _max: {
+            installmentNumber: true,
+          },
+        });
+
+        const offset = lastInstallment._max.installmentNumber ?? 0;
+
+        if (installments.length > 0) {
+          await tx.accountReceivable.createMany({
+            data: installments.map((item, index) => ({
+              studentId: current.studentId,
+
+              enrollmentId: id,
+
+              concept: 'TUITION',
+
+              description: `Cuota renegociada ${index + 1}`,
+
+              installmentNumber: offset + index + 1,
+
+              amount: item.amount,
+
+              dueDate: item.dueDate,
+
+              status: 'ACTIVE',
+            })),
+          });
+        }
+
+        await tx.enrollment.update({
+          where: {
+            id,
+          },
+
+          data: {
+            tuitionAmount: amounts.tuitionAmount,
+
+            discountAmount: amounts.discountAmount,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        const previousData = {
+          tuitionAmount: current.tuitionAmount.toFixed(2),
+
+          discountAmount: current.discountAmount.toFixed(2),
+
+          netTuition: financial.netTuition.toFixed(2),
+
+          netPaid: financial.netPaid.toFixed(2),
+
+          balance: financial.balance.toFixed(2),
+
+          replacedReceivables: pending.map((item) => ({
+            id: item.id,
+
+            balance: item.balance.toFixed(2),
+          })),
+        };
+
+        const newData = {
+          operationCode,
+
+          tuitionAmount: amounts.tuitionAmount.toFixed(2),
+
+          discountAmount: amounts.discountAmount.toFixed(2),
+
+          netTuition: amounts.netTuition.toFixed(2),
+
+          netPaid: financial.netPaid.toFixed(2),
+
+          balance: newBalance.toFixed(2),
+
+          installments: installments.map((item, index) => ({
+            installmentNumber: offset + index + 1,
+
+            amount: item.amount.toFixed(2),
+
+            dueDate: formatDateOnly(item.dueDate),
+          })),
+        };
+
+        await tx.enrollmentHistory.create({
+          data: {
+            enrollmentId: id,
+            action: 'RENEGOTIATED',
+            previousData,
+            newData,
+            reason,
+            performedBy: userId,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        await this.auditService.log(
+          {
+            module: 'ENROLLMENTS',
+            action: 'ADJUST',
+            entity: 'enrollments',
+            entityId: id,
+
+            previousData,
+            newData,
+
+            description: reason,
+
+            performedBy: userId,
+          },
+
+          tx,
+        );
+
+        return {
+          enrollmentId: id,
+          studentId: current.studentId,
+
+          operationCode,
+
+          previousBalance: financial.balance.toFixed(2),
+
+          netPaid: financial.netPaid.toFixed(2),
+
+          newNetTuition: amounts.netTuition.toFixed(2),
+
+          newBalance: newBalance.toFixed(2),
+
+          replacedInstallments: pending.length,
+
+          newInstallments: installments.length,
+        };
+      },
+
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  private async getActiveEnrollment(tx: Prisma.TransactionClient, id: number) {
+    const enrollment = await tx.enrollment.findUnique({
+      where: {
+        id,
+      },
+
+      select: {
+        id: true,
+        studentId: true,
+        cycleId: true,
+        status: true,
+        enrollmentDate: true,
+        startDate: true,
+        endDate: true,
+
+        tuitionAmount: true,
+        discountAmount: true,
+        cardAmount: true,
+
+        student: {
+          select: {
+            isActive: true,
+          },
+        },
+
+        cycle: {
+          select: {
+            status: true,
+
+            academicPeriod: {
+              select: {
+                status: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!enrollment) {
+      throw new NotFoundException('La matrícula no existe.');
+    }
+
+    if (enrollment.status !== 'ACTIVE') {
+      throw new ConflictException('La operación requiere una matrícula activa.');
+    }
+
+    if (!enrollment.student.isActive) {
+      throw new ConflictException('El estudiante está inactivo.');
+    }
+
+    if (
+      enrollment.cycle.status !== 'ACTIVE' ||
+      enrollment.cycle.academicPeriod.status !== 'ACTIVE'
+    ) {
+      throw new ConflictException('El ciclo y el periodo deben estar activos.');
+    }
+
+    return enrollment;
+  }
+
+  private async getTuitionFinancialData(
+    tx: Prisma.TransactionClient,
+    enrollment: {
+      id: number;
+      studentId: number;
+      tuitionAmount: Prisma.Decimal;
+      discountAmount: Prisma.Decimal;
+    },
+  ) {
+    const [allBalances, unsupportedAdjustment, incomingTransfer] = await Promise.all([
+      getReceivableBalances(tx, enrollment.studentId, enrollment.id),
+
+      tx.receivableAdjustment.findFirst({
+        where: {
+          accountReceivable: {
+            enrollmentId: enrollment.id,
+            concept: 'TUITION',
+          },
+
+          type: {
+            notIn: ['RESTRUCTURE_OUT'],
+          },
+        },
+
+        select: {
+          id: true,
+        },
+      }),
+
+      tx.enrollmentHistory.findFirst({
+        where: {
+          targetEnrollmentId: enrollment.id,
+          action: 'TRANSFERRED',
+        },
+
+        select: {
+          id: true,
+        },
+      }),
+    ]);
+
+    if (unsupportedAdjustment || incomingTransfer) {
+      throw new ConflictException(
+        'La matrícula tiene créditos trasladados o ajustes que requieren revisión financiera.',
+      );
+    }
+
+    const balances = allBalances.filter((item) => item.concept === 'TUITION');
+
+    let netPaid = new Prisma.Decimal(0);
+
+    let balance = new Prisma.Decimal(0);
+
+    let adjustedAmount = new Prisma.Decimal(0);
+
+    for (const item of balances) {
+      if (item.balance.lt(0) || item.netPaid.lt(0) || item.adjustedAmount.lt(0)) {
+        throw new ConflictException('Existen inconsistencias financieras en la matrícula.');
+      }
+
+      if (item.status !== 'ACTIVE' && !item.balance.isZero()) {
+        throw new ConflictException('Existen obligaciones inactivas con saldo pendiente.');
+      }
+
+      netPaid = netPaid.plus(item.netPaid);
+
+      balance = balance.plus(item.balance);
+
+      adjustedAmount = adjustedAmount.plus(item.adjustedAmount);
+    }
+
+    const netTuition = enrollment.tuitionAmount.minus(enrollment.discountAmount);
+
+    if (!adjustedAmount.eq(netTuition) || !balance.plus(netPaid).eq(netTuition)) {
+      throw new ConflictException(
+        'Las obligaciones no coinciden con el costo vigente de enseñanza.',
+      );
+    }
+
+    return {
+      balances,
+      netTuition,
+      netPaid,
+      balance,
+    };
+  }
+
+  private validateAmounts(tuition: string, discount: string) {
+    const tuitionAmount = new Prisma.Decimal(tuition);
+
+    const discountAmount = new Prisma.Decimal(discount);
+
+    if (tuitionAmount.lt(0) || discountAmount.lt(0)) {
+      throw new BadRequestException('Los importes no pueden ser negativos.');
+    }
+
+    if (discountAmount.gt(tuitionAmount)) {
+      throw new BadRequestException('El descuento no puede superar el costo de enseñanza.');
+    }
+
+    return {
+      tuitionAmount,
+      discountAmount,
+
+      netTuition: tuitionAmount.minus(discountAmount),
+    };
+  }
+
+  private prepareInstallments(
+    input: EnrollmentInstallmentDto[],
+    expectedAmount: Prisma.Decimal,
+    minimumDate: Date,
+  ) {
+    let total = new Prisma.Decimal(0);
+
+    const installments = input.map((item, index) => ({
+      installmentNumber: index + 1,
+
+      amount: new Prisma.Decimal(item.amount),
+
+      dueDate: parseDateOnly(item.dueDate),
+    }));
+
+    for (let index = 0; index < installments.length; index++) {
+      const item = installments[index];
+
+      if (item.amount.lte(0)) {
+        throw new BadRequestException('Las cuotas deben ser mayores a cero.');
+      }
+
+      if (item.dueDate < minimumDate) {
+        throw new BadRequestException('El vencimiento no puede ser anterior a la operación.');
+      }
+
+      if (index > 0 && item.dueDate < installments[index - 1].dueDate) {
+        throw new BadRequestException('Las cuotas deben estar ordenadas por vencimiento.');
+      }
+
+      total = total.plus(item.amount);
+    }
+
+    if (!total.eq(expectedAmount)) {
+      throw new BadRequestException(
+        `Las cuotas deben sumar exactamente S/ ${expectedAmount.toFixed(2)}.`,
+      );
+    }
+
+    return installments;
+  }
+
+  private async validateTargetAcademicData(
+    tx: Prisma.TransactionClient,
+    dto: CreateEnrollmentDto,
+    startDate: Date,
+    endDate: Date,
+    today: Date,
+  ) {
+    const cycle = await tx.cycle.findUnique({
+      where: {
+        id: dto.cycleId,
+      },
+
+      select: {
+        status: true,
+        startDate: true,
+        endDate: true,
+
+        academicPeriod: {
+          select: {
+            status: true,
+          },
+        },
+
+        cycleType: {
+          select: {
+            isActive: true,
+          },
+        },
+      },
+    });
+
+    if (!cycle) {
+      throw new NotFoundException('El ciclo de destino no existe.');
+    }
+
+    if (
+      cycle.status !== 'ACTIVE' ||
+      cycle.academicPeriod.status !== 'ACTIVE' ||
+      !cycle.cycleType.isActive
+    ) {
+      throw new ConflictException('El ciclo de destino no está disponible.');
+    }
+
+    if (today > cycle.endDate || startDate < cycle.startDate || endDate > cycle.endDate) {
+      throw new BadRequestException(
+        'Las fechas no corresponden a la vigencia del ciclo de destino.',
+      );
+    }
+
+    const cycleGroupId = dto.cycleGroupId ?? null;
+
+    const group =
+      cycleGroupId !== null
+        ? await tx.cycleGroup.findUnique({
+            where: {
+              id: cycleGroupId,
+            },
+
+            select: {
+              cycleId: true,
+              areaId: true,
+              shiftId: true,
+              classroomId: true,
+              modality: true,
+              isActive: true,
+            },
+          })
+        : null;
+
+    if (cycleGroupId !== null && !group) {
+      throw new NotFoundException('El grupo no existe.');
+    }
+
+    if (group && (!group.isActive || group.cycleId !== dto.cycleId)) {
+      throw new ConflictException('El grupo no está disponible para el ciclo seleccionado.');
+    }
+
+    if (group) {
+      const fields = ['areaId', 'shiftId', 'classroomId', 'modality'] as const;
+
+      for (const field of fields) {
+        if (group[field] != null && dto[field] != null && group[field] !== dto[field]) {
+          throw new BadRequestException(
+            'Las asignaciones no coinciden con la configuración del grupo.',
+          );
+        }
+      }
+    }
+
+    let areaId = group?.areaId ?? dto.areaId ?? null;
+
+    const careerId = dto.careerId ?? null;
+
+    const shiftId = group?.shiftId ?? dto.shiftId ?? null;
+
+    const classroomId = group?.classroomId ?? dto.classroomId ?? null;
+
+    const modality = group?.modality ?? dto.modality ?? null;
+
+    if (careerId !== null) {
+      const career = await tx.career.findUnique({
+        where: {
+          id: careerId,
+        },
+
+        select: {
+          areaId: true,
+          isActive: true,
+        },
+      });
+
+      if (!career) {
+        throw new NotFoundException('La carrera no existe.');
+      }
+
+      if (!career.isActive) {
+        throw new ConflictException('La carrera está inactiva.');
+      }
+
+      if (areaId !== null && areaId !== career.areaId) {
+        throw new BadRequestException('La carrera no pertenece al área seleccionada.');
+      }
+
+      areaId = career.areaId;
+    }
+
+    const [area, shift, classroom] = await Promise.all([
+      areaId !== null
+        ? tx.area.findUnique({
+            where: {
+              id: areaId,
+            },
+
+            select: {
+              isActive: true,
+            },
+          })
+        : undefined,
+
+      shiftId !== null
+        ? tx.shift.findUnique({
+            where: {
+              id: shiftId,
+            },
+
+            select: {
+              isActive: true,
+            },
+          })
+        : undefined,
+
+      classroomId !== null
+        ? tx.classroom.findUnique({
+            where: {
+              id: classroomId,
+            },
+
+            select: {
+              isActive: true,
+            },
+          })
+        : undefined,
+    ]);
+
+    if (areaId !== null && !area?.isActive) {
+      throw new ConflictException('El área no está disponible.');
+    }
+
+    if (shiftId !== null && !shift?.isActive) {
+      throw new ConflictException('El turno no está disponible.');
+    }
+
+    if (classroomId !== null && !classroom?.isActive) {
+      throw new ConflictException('El aula no está disponible.');
+    }
+
+    return {
+      cycleGroupId,
+      areaId,
+      careerId,
+      shiftId,
+      classroomId,
+      modality,
+
+      targetAdmission: dto.targetAdmission?.trim() || null,
+
+      observations: dto.observations?.trim() || null,
+    };
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollment-status.controller.ts ==========
+
+import { Body, Controller, Param, ParseIntPipe, Patch } from '@nestjs/common';
+
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+
+import { UpdateEnrollmentStatusDto } from './dto/enrollment-status.dto';
+
+import { EnrollmentStatusService } from './enrollment-status.service';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('enrollments')
+export class EnrollmentStatusController {
+  constructor(private readonly enrollmentStatusService: EnrollmentStatusService) {}
+
+  @Patch(':id/status')
+  updateStatus(
+    @Param('id', ParseIntPipe)
+    id: number,
+
+    @Body()
+    dto: UpdateEnrollmentStatusDto,
+
+    @CurrentUser()
+    user: User,
+  ) {
+    return this.enrollmentStatusService.updateStatus(id, dto, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollment-status.service.ts ==========
+
+import { randomUUID } from 'node:crypto';
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import {
+  Prisma,
+  EnrollmentStatus,
+  EnrollmentAction,
+  AuditAction,
+} from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+
+import { AuditService } from '../../common/audit/audit.service';
+
+import { todayDateOnly, formatDateOnly } from '../../common/utils/date.util';
+
+import { getReceivableBalances } from '../../common/utils/receivable-balance.util';
+
+import {
+  EnrollmentDebtPolicy,
+  EnrollmentStatusOperation,
+  UpdateEnrollmentStatusDto,
+} from './dto/enrollment-status.dto';
+
+const operations = {
+  FINISH: {
+    status: 'FINISHED',
+    historyAction: 'FINISHED',
+    auditAction: 'CLOSE',
+  },
+
+  WITHDRAW: {
+    status: 'WITHDRAWN',
+    historyAction: 'WITHDRAWN',
+    auditAction: 'CLOSE',
+  },
+
+  CANCEL: {
+    status: 'CANCELLED',
+    historyAction: 'CANCELLED',
+    auditAction: 'CANCEL',
+  },
+
+  REACTIVATE: {
+    status: 'ACTIVE',
+    historyAction: 'REACTIVATED',
+    auditAction: 'REOPEN',
+  },
+} satisfies Record<
+  EnrollmentStatusOperation,
+  {
+    status: EnrollmentStatus;
+    historyAction: EnrollmentAction;
+    auditAction: AuditAction;
+  }
+>;
+
+@Injectable()
+export class EnrollmentStatusService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  async updateStatus(id: number, dto: UpdateEnrollmentStatusDto, userId: string) {
+    const reason = dto.reason.trim();
+
+    if (!reason) {
+      throw new BadRequestException('Ingresa el motivo de la operación.');
+    }
+
+    if (dto.action === EnrollmentStatusOperation.WITHDRAW && !dto.debtPolicy) {
+      throw new BadRequestException('Selecciona qué hacer con las deudas pendientes.');
+    }
+
+    if (dto.action !== EnrollmentStatusOperation.WITHDRAW && dto.debtPolicy != null) {
+      throw new BadRequestException('La política de deuda solo se utiliza en retiros.');
+    }
+
+    const today = todayDateOnly();
+    const operation = operations[dto.action];
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const current = await tx.enrollment.findUnique({
+          where: {
+            id,
+          },
+
+          select: {
+            id: true,
+            studentId: true,
+            cycleId: true,
+            enrollmentDate: true,
+            startDate: true,
+            endDate: true,
+            closedDate: true,
+            status: true,
+
+            student: {
+              select: {
+                isActive: true,
+              },
+            },
+
+            cycle: {
+              select: {
+                status: true,
+
+                academicPeriod: {
+                  select: {
+                    status: true,
+                  },
+                },
+
+                cycleType: {
+                  select: {
+                    isActive: true,
+                  },
+                },
+              },
+            },
+
+            cycleGroup: {
+              select: {
+                isActive: true,
+              },
+            },
+
+            area: {
+              select: {
+                isActive: true,
+              },
+            },
+
+            career: {
+              select: {
+                isActive: true,
+              },
+            },
+
+            shift: {
+              select: {
+                isActive: true,
+              },
+            },
+
+            classroom: {
+              select: {
+                isActive: true,
+              },
+            },
+          },
+        });
+
+        if (!current) {
+          throw new NotFoundException('La matrícula no existe.');
+        }
+
+        const reactivating = dto.action === EnrollmentStatusOperation.REACTIVATE;
+
+        if (reactivating) {
+          if (current.status !== 'WITHDRAWN') {
+            throw new ConflictException('Solo se pueden reactivar matrículas retiradas.');
+          }
+        } else if (current.status !== 'ACTIVE') {
+          throw new ConflictException('La operación requiere una matrícula activa.');
+        }
+
+        if (current.cycle.status !== 'ACTIVE' || current.cycle.academicPeriod.status !== 'ACTIVE') {
+          throw new ConflictException('El ciclo y el periodo académico deben estar activos.');
+        }
+
+        if (today < current.enrollmentDate) {
+          throw new ConflictException(
+            'La fecha de operación no puede ser anterior al registro de la matrícula.',
+          );
+        }
+
+        const previousData = {
+          status: current.status,
+
+          closedDate: current.closedDate ? formatDateOnly(current.closedDate) : null,
+        };
+
+        let adjustmentOperationCode: string | null = null;
+
+        let adjustedAmount = new Prisma.Decimal(0);
+
+        let adjustedReceivables = 0;
+
+        switch (dto.action) {
+          case EnrollmentStatusOperation.FINISH: {
+            if (today < current.endDate) {
+              throw new ConflictException(
+                'La matrícula todavía no alcanzó su fecha de finalización. Utiliza el retiro si el estudiante dejará de asistir antes.',
+              );
+            }
+
+            break;
+          }
+
+          case EnrollmentStatusOperation.WITHDRAW: {
+            if (dto.debtPolicy === EnrollmentDebtPolicy.WAIVE) {
+              const result = await this.waivePendingBalance(
+                tx,
+                current.studentId,
+                current.id,
+                reason,
+                userId,
+              );
+
+              adjustmentOperationCode = result.operationCode;
+
+              adjustedAmount = result.amount;
+
+              adjustedReceivables = result.count;
+            }
+
+            break;
+          }
+
+          case EnrollmentStatusOperation.CANCEL: {
+            const result = await this.cancelEnrollmentReceivables(
+              tx,
+              current.studentId,
+              current.id,
+              reason,
+              userId,
+            );
+
+            adjustmentOperationCode = result.operationCode;
+
+            adjustedAmount = result.amount;
+
+            adjustedReceivables = result.count;
+
+            break;
+          }
+
+          case EnrollmentStatusOperation.REACTIVATE: {
+            if (!current.student.isActive) {
+              throw new ConflictException('El estudiante está inactivo.');
+            }
+
+            if (today > current.endDate) {
+              throw new ConflictException('La vigencia de esta matrícula ya finalizó.');
+            }
+
+            if (
+              !current.cycle.cycleType.isActive ||
+              current.cycleGroup?.isActive === false ||
+              current.area?.isActive === false ||
+              current.career?.isActive === false ||
+              current.shift?.isActive === false ||
+              current.classroom?.isActive === false
+            ) {
+              throw new ConflictException('La matrícula tiene asignaciones académicas inactivas.');
+            }
+
+            await this.validateReactivation(tx, current.id, current.studentId);
+
+            break;
+          }
+        }
+
+        const saved = await tx.enrollment.update({
+          where: {
+            id,
+          },
+
+          data: {
+            status: operation.status,
+
+            closedDate: reactivating ? null : today,
+          },
+
+          select: {
+            id: true,
+            studentId: true,
+            cycleId: true,
+            status: true,
+            closedDate: true,
+          },
+        });
+
+        const newData = {
+          status: saved.status,
+
+          closedDate: saved.closedDate ? formatDateOnly(saved.closedDate) : null,
+
+          debtPolicy: dto.debtPolicy ?? null,
+
+          adjustmentOperationCode,
+
+          adjustedAmount: adjustedAmount.toFixed(2),
+
+          adjustedReceivables,
+        };
+
+        await tx.enrollmentHistory.create({
+          data: {
+            enrollmentId: id,
+
+            action: operation.historyAction,
+
+            previousData,
+            newData,
+            reason,
+
+            performedBy: userId,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        await this.auditService.log(
+          {
+            module: 'ENROLLMENTS',
+
+            action: operation.auditAction,
+
+            entity: 'enrollments',
+            entityId: id,
+
+            previousData,
+            newData,
+
+            description: reason,
+
+            performedBy: userId,
+          },
+
+          tx,
+        );
+
+        return {
+          ...saved,
+
+          adjustedAmount: adjustedAmount.toFixed(2),
+
+          adjustedReceivables,
+
+          adjustmentOperationCode,
+        };
+      },
+
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  private async waivePendingBalance(
+    tx: Prisma.TransactionClient,
+    studentId: number,
+    enrollmentId: number,
+    reason: string,
+    userId: string,
+  ) {
+    const balances = await getReceivableBalances(tx, studentId, enrollmentId);
+
+    for (const item of balances) {
+      if (item.balance.lt(0) || item.netPaid.lt(0) || item.adjustedAmount.lt(0)) {
+        throw new ConflictException('Existen inconsistencias en las obligaciones económicas.');
+      }
+
+      if (item.status !== 'ACTIVE' && !item.balance.isZero()) {
+        throw new ConflictException('Existe una obligación inactiva con saldo pendiente.');
+      }
+    }
+
+    const pending = balances.filter((item) => item.status === 'ACTIVE' && item.balance.gt(0));
+
+    if (pending.length === 0) {
+      return {
+        operationCode: null,
+        amount: new Prisma.Decimal(0),
+        count: 0,
+      };
+    }
+
+    const operationCode = randomUUID();
+
+    await tx.receivableAdjustment.createMany({
+      data: pending.map((item) => ({
+        accountReceivableId: item.id,
+        operationCode,
+        type: 'WAIVER',
+        amount: item.balance,
+        reason,
+        performedBy: userId,
+      })),
+    });
+
+    const total = pending.reduce(
+      (sum, item) => sum.plus(item.balance),
+
+      new Prisma.Decimal(0),
+    );
+
+    await this.auditService.log(
+      {
+        module: 'ACCOUNTS_RECEIVABLE',
+        action: 'ADJUST',
+        entity: 'receivable_adjustments',
+        entityId: enrollmentId,
+
+        newData: {
+          enrollmentId,
+          operationCode,
+          type: 'WAIVER',
+
+          receivables: pending.map((item) => ({
+            id: item.id,
+
+            amount: item.balance.toFixed(2),
+          })),
+
+          total: total.toFixed(2),
+        },
+
+        description: reason,
+        performedBy: userId,
+      },
+
+      tx,
+    );
+
+    return {
+      operationCode,
+      amount: total,
+      count: pending.length,
+    };
+  }
+
+  private async cancelEnrollmentReceivables(
+    tx: Prisma.TransactionClient,
+    studentId: number,
+    enrollmentId: number,
+    reason: string,
+    userId: string,
+  ) {
+    const [attendance, examParticipant, balances] = await Promise.all([
+      tx.attendance.findFirst({
+        where: {
+          enrollmentId,
+        },
+
+        select: {
+          id: true,
+        },
+      }),
+
+      tx.examParticipant.findFirst({
+        where: {
+          enrollmentId,
+        },
+
+        select: {
+          id: true,
+        },
+      }),
+
+      getReceivableBalances(tx, studentId, enrollmentId),
+    ]);
+
+    if (attendance || examParticipant) {
+      throw new ConflictException(
+        'La matrícula tiene registros académicos. Utiliza el retiro en lugar de la cancelación.',
+      );
+    }
+
+    if (balances.some((item) => item.hasPayments || item.hasAdjustments)) {
+      throw new ConflictException(
+        'La matrícula tiene movimientos financieros. No puede cancelarse directamente.',
+      );
+    }
+
+    if (
+      balances.some(
+        (item) => item.status !== 'ACTIVE' || item.amount.lte(0) || !item.balance.eq(item.amount),
+      )
+    ) {
+      throw new ConflictException('Las obligaciones económicas no permiten cancelar la matrícula.');
+    }
+
+    if (balances.length === 0) {
+      return {
+        operationCode: null,
+        amount: new Prisma.Decimal(0),
+        count: 0,
+      };
+    }
+
+    const operationCode = randomUUID();
+
+    await tx.receivableAdjustment.createMany({
+      data: balances.map((item) => ({
+        accountReceivableId: item.id,
+        operationCode,
+        type: 'DECREASE',
+        amount: item.amount,
+        reason,
+        performedBy: userId,
+      })),
+    });
+
+    const result = await tx.accountReceivable.updateMany({
+      where: {
+        enrollmentId,
+
+        id: {
+          in: balances.map((item) => item.id),
+        },
+
+        status: 'ACTIVE',
+      },
+
+      data: {
+        status: 'CANCELLED',
+      },
+    });
+
+    if (result.count !== balances.length) {
+      throw new ConflictException('Las obligaciones cambiaron durante la operación.');
+    }
+
+    const total = balances.reduce(
+      (sum, item) => sum.plus(item.amount),
+
+      new Prisma.Decimal(0),
+    );
+
+    await this.auditService.log(
+      {
+        module: 'ACCOUNTS_RECEIVABLE',
+        action: 'CANCEL',
+        entity: 'accounts_receivable',
+        entityId: enrollmentId,
+
+        newData: {
+          enrollmentId,
+          operationCode,
+
+          receivables: balances.map((item) => ({
+            id: item.id,
+
+            amount: item.amount.toFixed(2),
+          })),
+
+          status: 'CANCELLED',
+
+          total: total.toFixed(2),
+        },
+
+        description: reason,
+        performedBy: userId,
+      },
+
+      tx,
+    );
+
+    return {
+      operationCode,
+      amount: total,
+      count: balances.length,
+    };
+  }
+
+  private async validateReactivation(
+    tx: Prisma.TransactionClient,
+    enrollmentId: number,
+    studentId: number,
+  ) {
+    const [activeEnrollment, withdrawal] = await Promise.all([
+      tx.enrollment.findFirst({
+        where: {
+          studentId,
+          status: 'ACTIVE',
+
+          id: {
+            not: enrollmentId,
+          },
+        },
+
+        select: {
+          id: true,
+        },
+      }),
+
+      tx.enrollmentHistory.findFirst({
+        where: {
+          enrollmentId,
+          action: 'WITHDRAWN',
+        },
+
+        select: {
+          newData: true,
+        },
+
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+    ]);
+
+    if (activeEnrollment) {
+      throw new ConflictException('El estudiante tiene otra matrícula activa.');
+    }
+
+    const data = withdrawal?.newData;
+
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      data.debtPolicy !== EnrollmentDebtPolicy.KEEP
+    ) {
+      throw new ConflictException(
+        'Solo se pueden reactivar matrículas retiradas sin condonación de deuda.',
+      );
+    }
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollments.controller.ts ==========
+
+import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Query } from '@nestjs/common';
+
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+
+import { PaginationDto } from '../../common/dto/pagination.dto';
+
+import {
+  CreateEnrollmentDto,
+  EnrollmentAcademicDto,
+  QueryEnrollmentsDto,
+} from './dto/enrollment.dto';
+
+import { EnrollmentsService } from './enrollments.service';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('enrollments')
+export class EnrollmentsController {
+  constructor(private readonly enrollmentsService: EnrollmentsService) {}
+
+  @Get()
+  findAll(@Query() dto: QueryEnrollmentsDto) {
+    return this.enrollmentsService.findAll(dto);
+  }
+
+  @Get('student/:studentId/history')
+  findStudentHistory(
+    @Param('studentId', ParseIntPipe)
+    studentId: number,
+
+    @Query() dto: PaginationDto,
+  ) {
+    return this.enrollmentsService.findStudentHistory(studentId, dto);
+  }
+
+  @Get(':id/history')
+  findHistory(@Param('id', ParseIntPipe) id: number, @Query() dto: PaginationDto) {
+    return this.enrollmentsService.findHistory(id, dto);
+  }
+
+  @Get(':id')
+  findOne(@Param('id', ParseIntPipe) id: number) {
+    return this.enrollmentsService.findOne(id);
+  }
+
+  @Post()
+  create(@Body() dto: CreateEnrollmentDto, @CurrentUser() user: User) {
+    return this.enrollmentsService.create(dto, user.userId);
+  }
+
+  @Patch(':id')
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: EnrollmentAcademicDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.enrollmentsService.update(id, dto, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollments.module.ts ==========
+
+import { Module } from '@nestjs/common';
+
+import { EnrollmentsController } from './enrollments.controller';
+
+import { EnrollmentsService } from './enrollments.service';
+
+import { EnrollmentStatusController } from './enrollment-status.controller';
+
+import { EnrollmentStatusService } from './enrollment-status.service';
+
+import { EnrollmentFinancialController } from './enrollment-financial.controller';
+
+import { EnrollmentFinancialService } from './enrollment-financial.service';
+
+import { EnrollmentBalancesController } from './enrollment-balances.controller';
+
+import { EnrollmentBalancesService } from './enrollment-balances.service';
+
+@Module({
+  controllers: [
+    EnrollmentsController,
+    EnrollmentStatusController,
+    EnrollmentFinancialController,
+    EnrollmentBalancesController,
+  ],
+
+  providers: [
+    EnrollmentsService,
+    EnrollmentStatusService,
+    EnrollmentFinancialService,
+    EnrollmentBalancesService,
+  ],
+})
+export class EnrollmentsModule {}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\enrollments.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { parseDateOnly, formatDateOnly, todayDateOnly } from '../../common/utils/date.util';
+
+import { getPagination, paginate } from '../../common/utils/pagination.util';
+
+import {
+  CreateEnrollmentDto,
+  EnrollmentAcademicDto,
+  QueryEnrollmentsDto,
+} from './dto/enrollment.dto';
+
+import { PaginationDto } from '../../common/dto/pagination.dto';
+
+const enrollmentListSelect = {
+  id: true,
+  studentId: true,
+  cycleId: true,
+  cycleGroupId: true,
+  enrollmentDate: true,
+  startDate: true,
+  endDate: true,
+  status: true,
+  tuitionAmount: true,
+  discountAmount: true,
+  cardAmount: true,
+
+  student: {
+    select: {
+      id: true,
+      code: true,
+      firstNames: true,
+      lastNames: true,
+      dni: true,
+      phone: true,
+    },
+  },
+
+  cycle: {
+    select: {
+      id: true,
+      name: true,
+
+      academicPeriod: {
+        select: {
+          id: true,
+          code: true,
+        },
+      },
+    },
+  },
+
+  cycleGroup: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+} satisfies Prisma.EnrollmentSelect;
+
+const enrollmentSelect = {
+  ...enrollmentListSelect,
+  areaId: true,
+  careerId: true,
+  shiftId: true,
+  classroomId: true,
+  modality: true,
+  targetAdmission: true,
+  observations: true,
+  closedDate: true,
+  createdAt: true,
+  updatedAt: true,
+
+  area: {
+    select: {
+      id: true,
+      code: true,
+      name: true,
+    },
+  },
+
+  career: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+
+  shift: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+
+  classroom: {
+    select: {
+      id: true,
+      code: true,
+      name: true,
+    },
+  },
+} satisfies Prisma.EnrollmentSelect;
+
+const receivableSelect = {
+  id: true,
+  concept: true,
+  description: true,
+  installmentNumber: true,
+  amount: true,
+  dueDate: true,
+  status: true,
+} satisfies Prisma.AccountReceivableSelect;
+
+type EnrollmentRecord = Prisma.EnrollmentGetPayload<{
+  select: typeof enrollmentSelect;
+}>;
+
+function enrollmentSnapshot(enrollment: EnrollmentRecord) {
+  return {
+    studentId: enrollment.studentId,
+    cycleId: enrollment.cycleId,
+    cycleGroupId: enrollment.cycleGroupId,
+    areaId: enrollment.areaId,
+    careerId: enrollment.careerId,
+    shiftId: enrollment.shiftId,
+    classroomId: enrollment.classroomId,
+    modality: enrollment.modality,
+    targetAdmission: enrollment.targetAdmission,
+
+    enrollmentDate: formatDateOnly(enrollment.enrollmentDate),
+
+    startDate: formatDateOnly(enrollment.startDate),
+
+    endDate: formatDateOnly(enrollment.endDate),
+
+    closedDate: enrollment.closedDate ? formatDateOnly(enrollment.closedDate) : null,
+
+    tuitionAmount: enrollment.tuitionAmount.toFixed(2),
+
+    discountAmount: enrollment.discountAmount.toFixed(2),
+
+    cardAmount: enrollment.cardAmount.toFixed(2),
+
+    status: enrollment.status,
+  };
+}
+
+@Injectable()
+export class EnrollmentsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  async findAll(dto: QueryEnrollmentsDto) {
+    const { page, limit, skip, take } = getPagination(dto);
+
+    const terms = dto.search?.trim().split(/\s+/).filter(Boolean);
+
+    const where: Prisma.EnrollmentWhereInput = {
+      cycle: {
+        academicPeriodId: dto.academicPeriodId,
+      },
+
+      cycleId: dto.cycleId,
+      cycleGroupId: dto.cycleGroupId,
+      studentId: dto.studentId,
+      status: dto.status,
+
+      ...(terms?.length && {
+        AND: terms.map((term) => ({
+          student: {
+            OR: [
+              {
+                code: {
+                  contains: term,
+                  mode: 'insensitive' as const,
+                },
+              },
+              {
+                firstNames: {
+                  contains: term,
+                  mode: 'insensitive' as const,
+                },
+              },
+              {
+                lastNames: {
+                  contains: term,
+                  mode: 'insensitive' as const,
+                },
+              },
+              {
+                dni: {
+                  contains: term,
+                },
+              },
+              {
+                phone: {
+                  contains: term,
+                },
+              },
+            ],
+          },
+        })),
+      }),
+    };
+
+    const [data, total] = await Promise.all([
+      this.prisma.enrollment.findMany({
+        where,
+        skip,
+        take,
+        select: enrollmentListSelect,
+
+        orderBy: [{ enrollmentDate: 'desc' }, { id: 'desc' }],
+      }),
+
+      this.prisma.enrollment.count({
+        where,
+      }),
+    ]);
+
+    return paginate(data, total, page, limit);
+  }
+
+  async findOne(id: number) {
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: {
+        id,
+      },
+
+      select: {
+        ...enrollmentSelect,
+
+        accountsReceivable: {
+          select: receivableSelect,
+
+          orderBy: [{ dueDate: 'asc' }, { installmentNumber: 'asc' }, { id: 'asc' }],
+        },
+      },
+    });
+
+    if (!enrollment) {
+      throw new NotFoundException('La matrícula no existe.');
+    }
+
+    return enrollment;
+  }
+
+  async findStudentHistory(studentId: number, dto: PaginationDto) {
+    const { page, limit, skip, take } = getPagination(dto);
+
+    const student = await this.prisma.student.findUnique({
+      where: {
+        id: studentId,
+      },
+
+      select: {
+        id: true,
+      },
+    });
+
+    if (!student) {
+      throw new NotFoundException('El estudiante no existe.');
+    }
+
+    const where = {
+      studentId,
+    };
+
+    const [data, total] = await Promise.all([
+      this.prisma.enrollment.findMany({
+        where,
+        skip,
+        take,
+        select: enrollmentListSelect,
+
+        orderBy: [{ enrollmentDate: 'desc' }, { id: 'desc' }],
+      }),
+
+      this.prisma.enrollment.count({
+        where,
+      }),
+    ]);
+
+    return paginate(data, total, page, limit);
+  }
+
+  async findHistory(enrollmentId: number, dto: PaginationDto) {
+    const { page, limit, skip, take } = getPagination(dto);
+
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: {
+        id: enrollmentId,
+      },
+
+      select: {
+        id: true,
+      },
+    });
+
+    if (!enrollment) {
+      throw new NotFoundException('La matrícula no existe.');
+    }
+
+    const where = {
+      enrollmentId,
+    };
+
+    const [data, total] = await Promise.all([
+      this.prisma.enrollmentHistory.findMany({
+        where,
+        skip,
+        take,
+
+        select: {
+          id: true,
+          enrollmentId: true,
+          targetEnrollmentId: true,
+          action: true,
+          previousData: true,
+          newData: true,
+          reason: true,
+          performedBy: true,
+          createdAt: true,
+        },
+
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+
+      this.prisma.enrollmentHistory.count({
+        where,
+      }),
+    ]);
+
+    return paginate(data, total, page, limit);
+  }
+
+  async create(dto: CreateEnrollmentDto, userId: string) {
+    const enrollmentDate = todayDateOnly();
+    const startDate = parseDateOnly(dto.startDate);
+    const endDate = parseDateOnly(dto.endDate);
+
+    if (startDate > endDate) {
+      throw new BadRequestException('La fecha de inicio no puede superar la fecha de fin.');
+    }
+
+    const tuitionAmount = new Prisma.Decimal(dto.tuitionAmount);
+
+    const discountAmount = new Prisma.Decimal(dto.discountAmount);
+
+    const cardAmount = new Prisma.Decimal(dto.cardAmount);
+
+    if (tuitionAmount.lt(0) || discountAmount.lt(0) || cardAmount.lt(0)) {
+      throw new BadRequestException('Los importes no pueden ser negativos.');
+    }
+
+    if (discountAmount.gt(tuitionAmount)) {
+      throw new BadRequestException('El descuento no puede superar el costo de enseñanza.');
+    }
+
+    const netTuition = tuitionAmount.minus(discountAmount);
+
+    const installments = dto.installments.map((item, index) => ({
+      installmentNumber: index + 1,
+      amount: new Prisma.Decimal(item.amount),
+      dueDate: parseDateOnly(item.dueDate),
+    }));
+
+    let totalInstallments = new Prisma.Decimal(0);
+
+    for (let index = 0; index < installments.length; index++) {
+      const installment = installments[index];
+
+      if (installment.amount.lte(0)) {
+        throw new BadRequestException('Las cuotas deben tener importes mayores a cero.');
+      }
+
+      if (installment.dueDate < enrollmentDate) {
+        throw new BadRequestException(
+          'El vencimiento no puede ser anterior al registro de la matrícula.',
+        );
+      }
+
+      if (index > 0 && installment.dueDate < installments[index - 1].dueDate) {
+        throw new BadRequestException('Las cuotas deben estar ordenadas por vencimiento.');
+      }
+
+      totalInstallments = totalInstallments.plus(installment.amount);
+    }
+
+    if (!totalInstallments.eq(netTuition)) {
+      throw new BadRequestException(
+        `Las cuotas deben sumar exactamente S/ ${netTuition.toFixed(2)}.`,
+      );
+    }
+
+    const cardDueDate = dto.cardDueDate ? parseDateOnly(dto.cardDueDate) : enrollmentDate;
+
+    if (cardAmount.gt(0) && cardDueDate < enrollmentDate) {
+      throw new BadRequestException(
+        'El vencimiento del carnet no puede ser anterior a la matrícula.',
+      );
+    }
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const [student, cycle, activeEnrollment] = await Promise.all([
+          tx.student.findUnique({
+            where: {
+              id: dto.studentId,
+            },
+
+            select: {
+              id: true,
+              isActive: true,
+            },
+          }),
+
+          tx.cycle.findUnique({
+            where: {
+              id: dto.cycleId,
+            },
+
+            select: {
+              id: true,
+              status: true,
+              startDate: true,
+              endDate: true,
+
+              academicPeriod: {
+                select: {
+                  status: true,
+                },
+              },
+
+              cycleType: {
+                select: {
+                  isActive: true,
+                },
+              },
+            },
+          }),
+
+          tx.enrollment.findFirst({
+            where: {
+              studentId: dto.studentId,
+              status: 'ACTIVE',
+            },
+
+            select: {
+              id: true,
+            },
+          }),
+        ]);
+
+        if (!student) {
+          throw new NotFoundException('El estudiante no existe.');
+        }
+
+        if (!student.isActive) {
+          throw new ConflictException('El estudiante está inactivo.');
+        }
+
+        if (activeEnrollment) {
+          throw new ConflictException('El estudiante ya tiene una matrícula activa.');
+        }
+
+        if (!cycle) {
+          throw new NotFoundException('El ciclo no existe.');
+        }
+
+        if (cycle.status !== 'ACTIVE' || cycle.academicPeriod.status !== 'ACTIVE') {
+          throw new ConflictException('El ciclo y el periodo académico deben estar activos.');
+        }
+
+        if (!cycle.cycleType.isActive) {
+          throw new ConflictException('El tipo de ciclo está inactivo.');
+        }
+
+        if (enrollmentDate > cycle.endDate) {
+          throw new ConflictException('El ciclo ya superó su fecha de finalización.');
+        }
+
+        if (startDate < cycle.startDate || endDate > cycle.endDate) {
+          throw new BadRequestException('Las fechas deben estar dentro de la vigencia del ciclo.');
+        }
+
+        if (endDate < enrollmentDate) {
+          throw new BadRequestException('La fecha de fin no puede ser anterior al registro.');
+        }
+
+        const academic = await this.resolveAcademicData(tx, dto.cycleId, dto);
+
+        const enrollment = await tx.enrollment.create({
+          data: {
+            studentId: dto.studentId,
+            cycleId: dto.cycleId,
+
+            ...academic,
+
+            enrollmentDate,
+            startDate,
+            endDate,
+
+            tuitionAmount,
+            discountAmount,
+            cardAmount,
+
+            status: 'ACTIVE',
+          },
+
+          select: enrollmentSelect,
+        });
+
+        const receivables: Prisma.AccountReceivableCreateManyInput[] = installments.map((item) => ({
+          studentId: student.id,
+          enrollmentId: enrollment.id,
+
+          concept: 'TUITION',
+
+          description: `Cuota ${item.installmentNumber}`,
+
+          installmentNumber: item.installmentNumber,
+
+          amount: item.amount,
+          dueDate: item.dueDate,
+          status: 'ACTIVE',
+        }));
+
+        if (cardAmount.gt(0)) {
+          receivables.push({
+            studentId: student.id,
+            enrollmentId: enrollment.id,
+            concept: 'CARD',
+            description: 'Carnet de estudiante',
+            installmentNumber: null,
+            amount: cardAmount,
+            dueDate: cardDueDate,
+            status: 'ACTIVE',
+          });
+        }
+
+        if (receivables.length > 0) {
+          await tx.accountReceivable.createMany({
+            data: receivables,
+          });
+        }
+
+        const snapshot = {
+          ...enrollmentSnapshot(enrollment),
+
+          installments: installments.map((item) => ({
+            installmentNumber: item.installmentNumber,
+
+            amount: item.amount.toFixed(2),
+
+            dueDate: formatDateOnly(item.dueDate),
+          })),
+
+          cardDueDate: cardAmount.gt(0) ? formatDateOnly(cardDueDate) : null,
+        };
+
+        await tx.enrollmentHistory.create({
+          data: {
+            enrollmentId: enrollment.id,
+            action: 'CREATED',
+            newData: snapshot,
+            performedBy: userId,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        await this.auditService.log(
+          {
+            module: 'ENROLLMENTS',
+            action: 'CREATE',
+            entity: 'enrollments',
+            entityId: enrollment.id,
+
+            newData: {
+              studentId: student.id,
+              cycleId: enrollment.cycleId,
+
+              receivables: receivables.length,
+
+              totalAmount: netTuition.plus(cardAmount).toFixed(2),
+            },
+
+            description: 'Registro de matrícula y generación de obligaciones.',
+
+            performedBy: userId,
+          },
+
+          tx,
+        );
+
+        return tx.enrollment.findUniqueOrThrow({
+          where: {
+            id: enrollment.id,
+          },
+
+          select: {
+            ...enrollmentSelect,
+
+            accountsReceivable: {
+              select: receivableSelect,
+
+              orderBy: [{ dueDate: 'asc' }, { installmentNumber: 'asc' }, { id: 'asc' }],
+            },
+          },
+        });
+      },
+
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  async update(id: number, dto: EnrollmentAcademicDto, userId: string) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const current = await tx.enrollment.findUnique({
+          where: {
+            id,
+          },
+
+          select: {
+            ...enrollmentSelect,
+
+            cycle: {
+              select: {
+                id: true,
+                name: true,
+                status: true,
+
+                academicPeriod: {
+                  select: {
+                    id: true,
+                    code: true,
+                    status: true,
+                  },
+                },
+              },
+            },
+          },
+        });
+
+        if (!current) {
+          throw new NotFoundException('La matrícula no existe.');
+        }
+
+        if (current.status !== 'ACTIVE') {
+          throw new ConflictException('Solo se pueden editar matrículas activas.');
+        }
+
+        if (current.cycle.status !== 'ACTIVE' || current.cycle.academicPeriod.status !== 'ACTIVE') {
+          throw new ConflictException('El ciclo o el periodo académico no está activo.');
+        }
+
+        const academic = await this.resolveAcademicData(tx, current.cycleId, dto, current);
+
+        const changedFields = (Object.keys(academic) as (keyof typeof academic)[]).filter(
+          (key) => academic[key] !== current[key],
+        );
+
+        if (changedFields.length === 0) {
+          return current;
+        }
+
+        const saved = await tx.enrollment.update({
+          where: {
+            id,
+          },
+
+          data: academic,
+          select: enrollmentSelect,
+        });
+
+        await tx.enrollmentHistory.create({
+          data: {
+            enrollmentId: id,
+            action: 'UPDATED',
+
+            previousData: enrollmentSnapshot(current),
+
+            newData: {
+              ...enrollmentSnapshot(saved),
+              changedFields,
+            },
+
+            performedBy: userId,
+          },
+
+          select: {
+            id: true,
+          },
+        });
+
+        await this.auditService.log(
+          {
+            module: 'ENROLLMENTS',
+            action: 'UPDATE',
+            entity: 'enrollments',
+            entityId: id,
+
+            newData: {
+              changedFields,
+            },
+
+            description: 'Actualización de información académica.',
+
+            performedBy: userId,
+          },
+
+          tx,
+        );
+
+        return saved;
+      },
+
+      {
+        isolationLevel: 'Serializable',
+      },
+    );
+  }
+
+  private async resolveAcademicData(
+    tx: Prisma.TransactionClient,
+    cycleId: number,
+    dto: EnrollmentAcademicDto,
+    current?: EnrollmentRecord,
+  ) {
+    const cycleGroupId = dto.cycleGroupId ?? null;
+
+    const group =
+      cycleGroupId !== null
+        ? await tx.cycleGroup.findUnique({
+            where: {
+              id: cycleGroupId,
+            },
+
+            select: {
+              id: true,
+              cycleId: true,
+              areaId: true,
+              shiftId: true,
+              classroomId: true,
+              modality: true,
+              isActive: true,
+            },
+          })
+        : null;
+
+    if (cycleGroupId !== null && !group) {
+      throw new NotFoundException('El grupo no existe.');
+    }
+
+    if (group && group.cycleId !== cycleId) {
+      throw new BadRequestException('El grupo no pertenece al ciclo seleccionado.');
+    }
+
+    if (group && !group.isActive) {
+      throw new ConflictException('El grupo está inactivo.');
+    }
+
+    if (group?.areaId != null && dto.areaId != null && dto.areaId !== group.areaId) {
+      throw new BadRequestException('El área no coincide con la configuración del grupo.');
+    }
+
+    if (group?.shiftId != null && dto.shiftId != null && dto.shiftId !== group.shiftId) {
+      throw new BadRequestException('El turno no coincide con la configuración del grupo.');
+    }
+
+    if (
+      group?.classroomId != null &&
+      dto.classroomId != null &&
+      dto.classroomId !== group.classroomId
+    ) {
+      throw new BadRequestException('El aula no coincide con la configuración del grupo.');
+    }
+
+    if (group?.modality != null && dto.modality != null && dto.modality !== group.modality) {
+      throw new BadRequestException('La modalidad no coincide con la configuración del grupo.');
+    }
+
+    const careerId = dto.careerId ?? null;
+
+    let areaId = group?.areaId ?? dto.areaId ?? null;
+
+    const shiftId = group?.shiftId ?? dto.shiftId ?? null;
+
+    const classroomId = group?.classroomId ?? dto.classroomId ?? null;
+
+    const modality = group?.modality ?? dto.modality ?? null;
+
+    if (careerId !== null) {
+      const career = await tx.career.findUnique({
+        where: {
+          id: careerId,
+        },
+
+        select: {
+          areaId: true,
+          isActive: true,
+        },
+      });
+
+      if (!career) {
+        throw new NotFoundException('La carrera no existe.');
+      }
+
+      if (!career.isActive && careerId !== current?.careerId) {
+        throw new ConflictException('La carrera está inactiva.');
+      }
+
+      if (areaId !== null && career.areaId !== areaId) {
+        throw new BadRequestException('La carrera no pertenece al área seleccionada.');
+      }
+
+      areaId = career.areaId;
+    }
+
+    const [area, shift, classroom] = await Promise.all([
+      areaId !== null
+        ? tx.area.findUnique({
+            where: {
+              id: areaId,
+            },
+
+            select: {
+              isActive: true,
+            },
+          })
+        : undefined,
+
+      shiftId !== null
+        ? tx.shift.findUnique({
+            where: {
+              id: shiftId,
+            },
+
+            select: {
+              isActive: true,
+            },
+          })
+        : undefined,
+
+      classroomId !== null
+        ? tx.classroom.findUnique({
+            where: {
+              id: classroomId,
+            },
+
+            select: {
+              isActive: true,
+            },
+          })
+        : undefined,
+    ]);
+
+    if (area === null) {
+      throw new NotFoundException('El área no existe.');
+    }
+
+    if (shift === null) {
+      throw new NotFoundException('El turno no existe.');
+    }
+
+    if (classroom === null) {
+      throw new NotFoundException('El aula no existe.');
+    }
+
+    if (area && !area.isActive && areaId !== current?.areaId) {
+      throw new ConflictException('El área está inactiva.');
+    }
+
+    if (shift && !shift.isActive && shiftId !== current?.shiftId) {
+      throw new ConflictException('El turno está inactivo.');
+    }
+
+    if (classroom && !classroom.isActive && classroomId !== current?.classroomId) {
+      throw new ConflictException('El aula está inactiva.');
+    }
+
+    return {
+      cycleGroupId,
+      areaId,
+      careerId,
+      shiftId,
+      classroomId,
+      modality,
+
+      targetAdmission: dto.targetAdmission?.trim() || null,
+
+      observations: dto.observations?.trim() || null,
+    };
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\dto\enrollment-financial.dto.ts ==========
+
+import { Transform, Type } from 'class-transformer';
+
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsNotEmpty,
+  IsObject,
+  IsString,
+  Matches,
+  MaxLength,
+  ValidateNested,
+} from 'class-validator';
+
+import { CreateEnrollmentDto, EnrollmentInstallmentDto } from './enrollment.dto';
+
+const moneyPattern = /^\d{1,10}(\.\d{1,2})?$/;
+
+export class TransferEnrollmentDto {
+  @IsObject()
+  @ValidateNested()
+  @Type(() => CreateEnrollmentDto)
+  enrollment!: CreateEnrollmentDto;
+
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  reason!: string;
+}
+
+export class RenegotiateEnrollmentDto {
+  @IsString()
+  @Matches(moneyPattern)
+  tuitionAmount!: string;
+
+  @IsString()
+  @Matches(moneyPattern)
+  discountAmount!: string;
+
+  @IsArray()
+  @ArrayMaxSize(60)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => EnrollmentInstallmentDto)
+  installments!: EnrollmentInstallmentDto[];
+
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  reason!: string;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\dto\enrollment-status.dto.ts ==========
+
+import { Transform } from 'class-transformer';
+
+import { IsEnum, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+
+export enum EnrollmentStatusOperation {
+  FINISH = 'FINISH',
+  WITHDRAW = 'WITHDRAW',
+  CANCEL = 'CANCEL',
+  REACTIVATE = 'REACTIVATE',
+}
+
+export enum EnrollmentDebtPolicy {
+  KEEP = 'KEEP',
+  WAIVE = 'WAIVE',
+}
+
+export class UpdateEnrollmentStatusDto {
+  @IsEnum(EnrollmentStatusOperation)
+  action!: EnrollmentStatusOperation;
+
+  @IsOptional()
+  @IsEnum(EnrollmentDebtPolicy)
+  debtPolicy?: EnrollmentDebtPolicy;
+
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  reason!: string;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\enrollments\dto\enrollment.dto.ts ==========
+
+import { Type } from 'class-transformer';
+
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsEnum,
+  IsInt,
+  IsObject,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+
+import { AcademicModality, EnrollmentStatus } from '../../../generated/prisma/client';
+
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+
+const moneyPattern = /^\d{1,10}(\.\d{1,2})?$/;
+const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+export class QueryEnrollmentsDto extends PaginationDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  academicPeriodId!: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  cycleId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  cycleGroupId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  studentId?: number;
+
+  @IsOptional()
+  @IsEnum(EnrollmentStatus)
+  status?: EnrollmentStatus;
+}
+
+export class EnrollmentAcademicDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  cycleGroupId?: number | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  areaId?: number | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  careerId?: number | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  shiftId?: number | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  classroomId?: number | null;
+
+  @IsOptional()
+  @IsEnum(AcademicModality)
+  modality?: AcademicModality | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  targetAdmission?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  observations?: string | null;
+}
+
+export class EnrollmentInstallmentDto {
+  @IsString()
+  @Matches(moneyPattern)
+  amount!: string;
+
+  @IsString()
+  @Matches(datePattern)
+  dueDate!: string;
+}
+
+export class CreateEnrollmentDto extends EnrollmentAcademicDto {
+  @IsInt()
+  @Min(1)
+  studentId!: number;
+
+  @IsInt()
+  @Min(1)
+  cycleId!: number;
+
+  @IsString()
+  @Matches(datePattern)
+  startDate!: string;
+
+  @IsString()
+  @Matches(datePattern)
+  endDate!: string;
+
+  @IsString()
+  @Matches(moneyPattern)
+  tuitionAmount!: string;
+
+  @IsString()
+  @Matches(moneyPattern)
+  discountAmount!: string;
+
+  @IsString()
+  @Matches(moneyPattern)
+  cardAmount!: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(datePattern)
+  cardDueDate?: string | null;
+
+  @IsArray()
+  @ArrayMaxSize(60)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => EnrollmentInstallmentDto)
+  installments!: EnrollmentInstallmentDto[];
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\accounts-receivable\accounts-receivable.controller.ts ==========
+
+import { Controller, Get, Param, ParseIntPipe, Query } from '@nestjs/common';
+
+import { AccountsReceivableService } from './accounts-receivable.service';
+
+import { QueryReceivablesDto } from './dto/query-receivables.dto';
+
+@Controller('accounts-receivable')
+export class AccountsReceivableController {
+  constructor(private readonly service: AccountsReceivableService) {}
+
+  @Get('students')
+  findStudents(@Query() dto: QueryReceivablesDto) {
+    return this.service.findStudents(dto);
+  }
+
+  @Get('students/:studentId')
+  findStudentReceivables(
+    @Param('studentId', ParseIntPipe)
+    studentId: number,
+  ) {
+    return this.service.findStudentReceivables(studentId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\accounts-receivable\accounts-receivable.module.ts ==========
+
+import { Module } from '@nestjs/common';
+
+import { AccountsReceivableController } from './accounts-receivable.controller';
+
+import { AccountsReceivableService } from './accounts-receivable.service';
+
+@Module({
+  controllers: [AccountsReceivableController],
+
+  providers: [AccountsReceivableService],
+})
+export class AccountsReceivableModule {}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\accounts-receivable\accounts-receivable.service.ts ==========
+
+import { Injectable, NotFoundException } from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+
+import { todayDateOnly } from '../../common/utils/date.util';
+
+import { getReceivableBalances } from '../../common/utils/receivable-balance.util';
+
+import { QueryReceivablesDto, ReceivableFilter } from './dto/query-receivables.dto';
+
+type DebtorRow = {
+  id: number;
+  code: string;
+  firstNames: string;
+  lastNames: string;
+  dni: string | null;
+  phone: string | null;
+  pendingAmount: string;
+  overdueAmount: string;
+  dueTodayAmount: string;
+  upcomingAmount: string;
+  pendingReceivables: number;
+};
+
+type DebtorQueryResult = {
+  total: number;
+  pendingAmount: string;
+  overdueAmount: string;
+  dueTodayAmount: string;
+  upcomingAmount: string;
+  data: DebtorRow[];
+};
+
+@Injectable()
+export class AccountsReceivableService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async findStudents(dto: QueryReceivablesDto) {
+    const page = dto.page;
+    const limit = dto.limit;
+    const offset = (page - 1) * limit;
+
+    const today = todayDateOnly();
+
+    const words = (dto.search ?? '').trim().split(/\s+/).filter(Boolean);
+
+    const searchConditions = words.map(
+      (word) => Prisma.sql`
+        (
+          STRPOS(
+            LOWER(
+              CONCAT_WS(
+                ' ',
+                s.first_names,
+                s.last_names,
+                s.code,
+                s.dni
+              )
+            ),
+            LOWER(${word})
+          ) > 0
+        )
+      `,
+    );
+
+    const searchFilter = searchConditions.length
+      ? Prisma.sql`
+          AND ${Prisma.join(searchConditions, ' AND ')}
+        `
+      : Prisma.empty;
+
+    const periodFilter = dto.academicPeriodId
+      ? Prisma.sql`
+          AND (
+            c.academic_period_id = ${dto.academicPeriodId}
+            OR ex.academic_period_id = ${dto.academicPeriodId}
+          )
+        `
+      : Prisma.empty;
+
+    let statusFilter = Prisma.empty;
+
+    switch (dto.status) {
+      case ReceivableFilter.OVERDUE:
+        statusFilter = Prisma.sql`
+          WHERE overdue_amount > 0
+        `;
+        break;
+
+      case ReceivableFilter.DUE_TODAY:
+        statusFilter = Prisma.sql`
+          WHERE due_today_amount > 0
+        `;
+        break;
+
+      case ReceivableFilter.UPCOMING:
+        statusFilter = Prisma.sql`
+          WHERE upcoming_amount > 0
+        `;
+        break;
+    }
+
+    const [result] = await this.prisma.$queryRaw<DebtorQueryResult[]>(Prisma.sql`
+      WITH scoped AS (
+        SELECT
+          ar.id,
+          ar.student_id,
+          ar.amount,
+          ar.due_date
+        FROM accounts_receivable ar
+        INNER JOIN students s
+          ON s.id = ar.student_id
+        LEFT JOIN enrollments e
+          ON e.id = ar.enrollment_id
+        LEFT JOIN cycles c
+          ON c.id = e.cycle_id
+        LEFT JOIN exam_participants ep
+          ON ep.id = ar.exam_participant_id
+        LEFT JOIN exams ex
+          ON ex.id = ep.exam_id
+        WHERE ar.status = 'ACTIVE'
+          ${searchFilter}
+          ${periodFilter}
+      ),
+
+      payment_totals AS (
+        SELECT
+          pa.account_receivable_id,
+          SUM(
+            CASE
+              WHEN p.type = 'PAYMENT'
+                THEN pa.amount
+              WHEN p.type = 'REVERSAL'
+                THEN -pa.amount
+              ELSE 0
+            END
+          ) AS net_paid
+        FROM payment_allocations pa
+        INNER JOIN scoped sc
+          ON sc.id = pa.account_receivable_id
+        INNER JOIN payments p
+          ON p.id = pa.payment_id
+        GROUP BY pa.account_receivable_id
+      ),
+
+      adjustment_totals AS (
+        SELECT
+          ra.account_receivable_id,
+          SUM(
+            CASE
+              WHEN ra.type IN (
+                'INCREASE',
+                'RESTRUCTURE_IN'
+              )
+                THEN ra.amount
+              ELSE -ra.amount
+            END
+          ) AS net_adjustments
+        FROM receivable_adjustments ra
+        INNER JOIN scoped sc
+          ON sc.id = ra.account_receivable_id
+        GROUP BY ra.account_receivable_id
+      ),
+
+      balances AS (
+        SELECT
+          sc.id,
+          sc.student_id,
+          sc.due_date,
+          sc.amount
+            + COALESCE(a.net_adjustments, 0)
+            - COALESCE(p.net_paid, 0)
+            AS balance
+        FROM scoped sc
+        LEFT JOIN payment_totals p
+          ON p.account_receivable_id = sc.id
+        LEFT JOIN adjustment_totals a
+          ON a.account_receivable_id = sc.id
+      ),
+
+      debtors AS (
+        SELECT
+          b.student_id,
+          COUNT(*)::int AS pending_receivables,
+          SUM(b.balance) AS pending_amount,
+          SUM(
+            CASE
+              WHEN b.due_date < ${today}::date
+                THEN b.balance
+              ELSE 0
+            END
+          ) AS overdue_amount,
+          SUM(
+            CASE
+              WHEN b.due_date = ${today}::date
+                THEN b.balance
+              ELSE 0
+            END
+          ) AS due_today_amount,
+          SUM(
+            CASE
+              WHEN b.due_date > ${today}::date
+                THEN b.balance
+              ELSE 0
+            END
+          ) AS upcoming_amount
+        FROM balances b
+        WHERE b.balance > 0
+        GROUP BY b.student_id
+      ),
+
+      filtered AS (
+        SELECT *
+        FROM debtors
+        ${statusFilter}
+      ),
+
+      paginated AS (
+        SELECT
+          s.id,
+          s.code,
+          s.first_names AS "firstNames",
+          s.last_names AS "lastNames",
+          s.dni,
+          s.phone,
+          f.pending_amount::text
+            AS "pendingAmount",
+          f.overdue_amount::text
+            AS "overdueAmount",
+          f.due_today_amount::text
+            AS "dueTodayAmount",
+          f.upcoming_amount::text
+            AS "upcomingAmount",
+          f.pending_receivables
+            AS "pendingReceivables"
+        FROM filtered f
+        INNER JOIN students s
+          ON s.id = f.student_id
+        ORDER BY
+          s.last_names,
+          s.first_names,
+          s.id
+        LIMIT ${limit}
+        OFFSET ${offset}
+      )
+
+      SELECT
+        (
+          SELECT COUNT(*)::int
+          FROM filtered
+        ) AS total,
+
+        COALESCE(
+          (
+            SELECT SUM(pending_amount)
+            FROM filtered
+          ),
+          0
+        )::text AS "pendingAmount",
+
+        COALESCE(
+          (
+            SELECT SUM(overdue_amount)
+            FROM filtered
+          ),
+          0
+        )::text AS "overdueAmount",
+
+        COALESCE(
+          (
+            SELECT SUM(due_today_amount)
+            FROM filtered
+          ),
+          0
+        )::text AS "dueTodayAmount",
+
+        COALESCE(
+          (
+            SELECT SUM(upcoming_amount)
+            FROM filtered
+          ),
+          0
+        )::text AS "upcomingAmount",
+
+        COALESCE(
+          (
+            SELECT jsonb_agg(
+              to_jsonb(paginated)
+              ORDER BY
+                "lastNames",
+                "firstNames",
+                id
+            )
+            FROM paginated
+          ),
+          '[]'::jsonb
+        ) AS data
+    `);
+
+    const total = result.total;
+
+    return {
+      data: result.data,
+
+      totals: {
+        pendingAmount: result.pendingAmount,
+        overdueAmount: result.overdueAmount,
+        dueTodayAmount: result.dueTodayAmount,
+        upcomingAmount: result.upcomingAmount,
+      },
+
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+        hasNextPage: page * limit < total,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+
+  async findStudentReceivables(studentId: number) {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const student = await tx.student.findUnique({
+          where: { id: studentId },
+
+          select: {
+            id: true,
+            code: true,
+            firstNames: true,
+            lastNames: true,
+            dni: true,
+            phone: true,
+            isActive: true,
+          },
+        });
+
+        if (!student) {
+          throw new NotFoundException('El estudiante no existe.');
+        }
+
+        const balances = await getReceivableBalances(tx, studentId);
+
+        const receivables = await tx.accountReceivable.findMany({
+          where: { studentId },
+
+          select: {
+            id: true,
+            enrollmentId: true,
+            examParticipantId: true,
+            description: true,
+            dueDate: true,
+            installmentNumber: true,
+
+            enrollment: {
+              select: {
+                id: true,
+                status: true,
+
+                cycle: {
+                  select: {
+                    id: true,
+                    name: true,
+
+                    academicPeriod: {
+                      select: {
+                        id: true,
+                        code: true,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+
+            examParticipant: {
+              select: {
+                exam: {
+                  select: {
+                    id: true,
+                    title: true,
+
+                    academicPeriod: {
+                      select: {
+                        id: true,
+                        code: true,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+
+          orderBy: [{ dueDate: 'asc' }, { id: 'asc' }],
+        });
+
+        const balanceMap = new Map(balances.map((item) => [item.id, item]));
+
+        let pendingAmount = new Prisma.Decimal(0);
+        let overdueAmount = new Prisma.Decimal(0);
+        let dueTodayAmount = new Prisma.Decimal(0);
+        let upcomingAmount = new Prisma.Decimal(0);
+
+        let hasInconsistencies = false;
+
+        const today = todayDateOnly();
+
+        const items = receivables.map((receivable) => {
+          const balance = balanceMap.get(receivable.id);
+
+          if (!balance) {
+            throw new Error('No se pudo conciliar una obligación.');
+          }
+
+          const inconsistent =
+            balance.balance.lt(0) ||
+            balance.netPaid.lt(0) ||
+            balance.adjustedAmount.lt(0) ||
+            (balance.status !== 'ACTIVE' && !balance.balance.isZero());
+
+          if (inconsistent) {
+            hasInconsistencies = true;
+          }
+
+          const pending = balance.status === 'ACTIVE' && balance.balance.gt(0);
+
+          const dueDate = receivable.dueDate.getTime();
+
+          const currentDate = today.getTime();
+
+          if (pending) {
+            pendingAmount = pendingAmount.plus(balance.balance);
+
+            if (dueDate < currentDate) {
+              overdueAmount = overdueAmount.plus(balance.balance);
+            } else if (dueDate === currentDate) {
+              dueTodayAmount = dueTodayAmount.plus(balance.balance);
+            } else {
+              upcomingAmount = upcomingAmount.plus(balance.balance);
+            }
+          }
+
+          const period =
+            receivable.enrollment?.cycle.academicPeriod ??
+            receivable.examParticipant?.exam.academicPeriod ??
+            null;
+
+          const dueStatus = inconsistent
+            ? 'INCONSISTENT'
+            : !pending
+              ? 'SETTLED'
+              : dueDate < currentDate
+                ? 'OVERDUE'
+                : dueDate === currentDate
+                  ? 'DUE_TODAY'
+                  : 'UPCOMING';
+
+          return {
+            id: receivable.id,
+            enrollmentId: receivable.enrollmentId,
+            examParticipantId: receivable.examParticipantId,
+
+            description: receivable.description,
+            installmentNumber: receivable.installmentNumber,
+            dueDate: receivable.dueDate,
+
+            academicPeriod: period,
+
+            cycle: receivable.enrollment?.cycle.name ?? null,
+
+            enrollmentStatus: receivable.enrollment?.status ?? null,
+
+            exam: receivable.examParticipant?.exam.title ?? null,
+
+            concept: balance.concept,
+            status: balance.status,
+            dueStatus,
+
+            amount: balance.amount.toFixed(2),
+            netAdjustments: balance.netAdjustments.toFixed(2),
+
+            adjustedAmount: balance.adjustedAmount.toFixed(2),
+
+            netPaid: balance.netPaid.toFixed(2),
+            balance: balance.balance.toFixed(2),
+
+            collectible: pending && !inconsistent,
+          };
+        });
+
+        return {
+          student,
+
+          totals: {
+            pendingAmount: pendingAmount.toFixed(2),
+            overdueAmount: overdueAmount.toFixed(2),
+            dueTodayAmount: dueTodayAmount.toFixed(2),
+            upcomingAmount: upcomingAmount.toFixed(2),
+            hasInconsistencies,
+          },
+
+          items,
+        };
+      },
+      {
+        isolationLevel: 'RepeatableRead',
+      },
+    );
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\accounts-receivable\dto\query-receivables.dto.ts ==========
+
+import { Type } from 'class-transformer';
+
+import { IsEnum, IsInt, IsOptional, Min } from 'class-validator';
+
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+
+export enum ReceivableFilter {
+  ALL = 'ALL',
+  OVERDUE = 'OVERDUE',
+  DUE_TODAY = 'DUE_TODAY',
+  UPCOMING = 'UPCOMING',
+}
+
+export class QueryReceivablesDto extends PaginationDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  academicPeriodId?: number;
+
+  @IsOptional()
+  @IsEnum(ReceivableFilter)
+  status: ReceivableFilter = ReceivableFilter.ALL;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\exam-score.util.ts ==========
+
+import { BadRequestException } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client';
+
+type ExamScoring = {
+  totalQuestions: number;
+  pointsPerCorrect: Prisma.Decimal | string | number;
+  pointsPerIncorrect: Prisma.Decimal | string | number;
+  pointsPerBlank: Prisma.Decimal | string | number;
+};
+
+const MAX_POINTS = new Prisma.Decimal('999999.9999');
+const MAX_SCORE = new Prisma.Decimal('99999999.9999');
+
+function parsePoints(value: Prisma.Decimal | string | number) {
+  let points: Prisma.Decimal;
+
+  try {
+    points = new Prisma.Decimal(value);
+  } catch {
+    throw new BadRequestException('La puntuación configurada no es válida.');
+  }
+
+  if (!points.isFinite() || points.lt(0) || points.gt(MAX_POINTS) || points.decimalPlaces() > 4) {
+    throw new BadRequestException('La puntuación configurada no es válida.');
+  }
+
+  return points;
+}
+
+export function validateExamScoring(scoring: ExamScoring) {
+  if (
+    !Number.isInteger(scoring.totalQuestions) ||
+    scoring.totalQuestions < 1 ||
+    scoring.totalQuestions > 2147483647
+  ) {
+    throw new BadRequestException('La cantidad de preguntas no es válida.');
+  }
+
+  const correct = parsePoints(scoring.pointsPerCorrect);
+  const incorrect = parsePoints(scoring.pointsPerIncorrect);
+  const blank = parsePoints(scoring.pointsPerBlank);
+  const maximum = Prisma.Decimal.max(correct, blank).mul(scoring.totalQuestions);
+
+  if (maximum.gt(MAX_SCORE)) {
+    throw new BadRequestException('El puntaje máximo excede el límite permitido.');
+  }
+
+  return { correct, incorrect, blank, maximum };
+}
+
+export function calculateExamScore(
+  scoring: ExamScoring,
+  correctAnswers: number,
+  incorrectAnswers: number,
+) {
+  const points = validateExamScoring(scoring);
+
+  if (!Number.isInteger(correctAnswers) || correctAnswers < 0) {
+    throw new BadRequestException('La cantidad de respuestas correctas no es válida.');
+  }
+
+  if (!Number.isInteger(incorrectAnswers) || incorrectAnswers < 0) {
+    throw new BadRequestException('La cantidad de respuestas incorrectas no es válida.');
+  }
+
+  if (correctAnswers + incorrectAnswers > scoring.totalQuestions) {
+    throw new BadRequestException('Las respuestas superan la cantidad de preguntas.');
+  }
+
+  const blankAnswers = scoring.totalQuestions - correctAnswers - incorrectAnswers;
+  const score = Prisma.Decimal.max(
+    0,
+    points.correct
+      .mul(correctAnswers)
+      .minus(points.incorrect.mul(incorrectAnswers))
+      .plus(points.blank.mul(blankAnswers)),
+  );
+
+  return { correctAnswers, incorrectAnswers, blankAnswers, score };
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\exam-state.util.ts ==========
+
+import { ConflictException } from '@nestjs/common';
+import type { ExamStatus } from '../../generated/prisma/client';
+
+type ExamStateContext = {
+  participantCount: number;
+  activeParticipantCount: number;
+  pendingGradeCount: number;
+  hasScope: boolean;
+  allowsExternal: boolean;
+};
+
+export function validateExamTransition(
+  current: ExamStatus,
+  target: ExamStatus,
+  context: ExamStateContext,
+) {
+  if (current === target) {
+    return;
+  }
+
+  if (target === 'CANCELLED' && ['PLANNED', 'OPEN'].includes(current)) {
+    if (context.participantCount !== 0) {
+      throw new ConflictException(
+        'La evaluación tiene participantes. Debe revisarse su participación y sus obligaciones antes de cancelarla.',
+      );
+    }
+    return;
+  }
+
+  if (current === 'PLANNED' && target === 'OPEN') {
+    if (!context.hasScope && !context.allowsExternal) {
+      throw new ConflictException(
+        'Selecciona ciclos participantes o habilita participantes externos.',
+      );
+    }
+    return;
+  }
+
+  if (current === 'OPEN' && target === 'COMPLETED') {
+    if (context.activeParticipantCount === 0) {
+      throw new ConflictException('La evaluación no tiene participantes activos.');
+    }
+    return;
+  }
+
+  if (current === 'COMPLETED' && target === 'CLOSED') {
+    if (context.pendingGradeCount !== 0) {
+      throw new ConflictException(
+        'Existen participantes pendientes de calificar o marcar como ausentes.',
+      );
+    }
+    return;
+  }
+
+  if (current === 'CLOSED' && target === 'COMPLETED') {
+    return;
+  }
+
+  throw new ConflictException('La transición de estado no está permitida.');
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\exams.controller.ts ==========
+
+import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Query } from '@nestjs/common';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+import { ChangeExamStatusDto, QueryExamsDto, SaveExamDto } from './dto/exam.dto';
+import { ExamsService } from './exams.service';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('exams')
+export class ExamsController {
+  constructor(private readonly exams: ExamsService) {}
+
+  @Get()
+  findAll(@Query() dto: QueryExamsDto) {
+    return this.exams.findAll(dto);
+  }
+
+  @Get(':id')
+  findOne(@Param('id', ParseIntPipe) id: number) {
+    return this.exams.findOne(id);
+  }
+
+  @Post()
+  create(@Body() dto: SaveExamDto, @CurrentUser() user: User) {
+    return this.exams.save(null, dto, user.userId);
+  }
+
+  @Patch(':id')
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: SaveExamDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.exams.save(id, dto, user.userId);
+  }
+
+  @Patch(':id/status')
+  changeStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ChangeExamStatusDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.exams.changeStatus(id, dto, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\exams.module.ts ==========
+
+import { Module } from '@nestjs/common';
+import { ExamsController } from './exams.controller';
+import { ExamsService } from './exams.service';
+import { SubjectsController } from './subjects.controller';
+import { SubjectsService } from './subjects.service';
+
+@Module({
+  controllers: [SubjectsController, ExamsController],
+  providers: [SubjectsService, ExamsService],
+})
+export class ExamsModule {}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\exams.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+import { parseDateOnly, formatDateOnly } from '../../common/utils/date.util';
+import { ChangeExamStatusDto, QueryExamsDto, SaveExamDto } from './dto/exam.dto';
+import { validateExamScoring } from './exam-score.util';
+import { validateExamTransition } from './exam-state.util';
+
+const examListSelect = {
+  id: true,
+  academicPeriodId: true,
+  title: true,
+  examType: true,
+  examDate: true,
+  status: true,
+  totalQuestions: true,
+  allowsExternal: true,
+  academicPeriod: { select: { id: true, code: true } },
+  subject: { select: { id: true, name: true, isActive: true } },
+  _count: { select: { participants: { where: { status: { not: 'CANCELLED' } } } } },
+} satisfies Prisma.ExamSelect;
+
+const examSelect = {
+  ...examListSelect,
+  subjectId: true,
+  defaultFee: true,
+  externalFee: true,
+  pointsPerCorrect: true,
+  pointsPerIncorrect: true,
+  pointsPerBlank: true,
+  observations: true,
+  createdBy: true,
+  createdAt: true,
+  updatedAt: true,
+  cycles: {
+    orderBy: { cycleId: 'asc' },
+    select: {
+      cycleId: true,
+      allGroups: true,
+      cycle: { select: { id: true, name: true } },
+      groups: {
+        orderBy: { cycleGroupId: 'asc' },
+        select: { cycleGroupId: true, cycleGroup: { select: { id: true, name: true } } },
+      },
+    },
+  },
+} satisfies Prisma.ExamSelect;
+
+type ExamRecord = Prisma.ExamGetPayload<{ select: typeof examSelect }>;
+
+@Injectable()
+export class ExamsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async findAll(dto: QueryExamsDto) {
+    const page = dto.page ?? 1;
+    const limit = dto.limit ?? 20;
+    const where: Prisma.ExamWhereInput = {
+      academicPeriodId: dto.academicPeriodId,
+      examType: dto.examType,
+      status: dto.status,
+      ...(dto.search?.trim()
+        ? { title: { contains: dto.search.trim(), mode: 'insensitive' } }
+        : {}),
+    };
+    const [rows, total] = await this.prisma.$transaction(
+      [
+        this.prisma.exam.findMany({
+          where,
+          select: examListSelect,
+          orderBy: [{ examDate: 'desc' }, { id: 'desc' }],
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+        this.prisma.exam.count({ where }),
+      ],
+      { isolationLevel: 'RepeatableRead' },
+    );
+    const totalPages = Math.ceil(total / limit);
+    return {
+      data: rows.map((row) => ({ ...row, examDate: formatDateOnly(row.examDate) })),
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+
+  async findOne(id: number) {
+    const exam = await this.prisma.exam.findUnique({ where: { id }, select: examSelect });
+    if (!exam) {
+      throw new NotFoundException('La evaluación no existe.');
+    }
+    return this.serialize(exam);
+  }
+
+  async save(id: number | null, dto: SaveExamDto, userId: string) {
+    const title = dto.title.trim();
+    if (!title || title.length > 150) {
+      throw new BadRequestException('El nombre de la evaluación no es válido.');
+    }
+    const examDate = parseDateOnly(dto.examDate);
+    const scoring = validateExamScoring(dto);
+    const defaultFee = this.parseFee(dto.defaultFee);
+    const externalFee = this.parseFee(dto.externalFee);
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const current =
+            id === null ? null : await tx.exam.findUnique({ where: { id }, select: examSelect });
+          if (id !== null && !current) {
+            throw new NotFoundException('La evaluación no existe.');
+          }
+          if (current && current.status !== 'PLANNED') {
+            throw new ConflictException(
+              'Solo se puede editar la configuración de una evaluación en borrador.',
+            );
+          }
+          if (current && (await tx.examParticipant.count({ where: { examId: current.id } }))) {
+            throw new ConflictException('La evaluación ya tiene participantes.');
+          }
+          await this.validateScope(tx, dto, examDate);
+          const data = {
+            academicPeriodId: dto.academicPeriodId,
+            title,
+            examType: dto.examType,
+            examDate,
+            subjectId: dto.subjectId ?? null,
+            totalQuestions: dto.totalQuestions,
+            pointsPerCorrect: scoring.correct,
+            pointsPerIncorrect: scoring.incorrect,
+            pointsPerBlank: scoring.blank,
+            defaultFee,
+            externalFee,
+            allowsExternal: dto.allowsExternal,
+            observations: dto.observations?.trim() || null,
+          };
+          const saved = current
+            ? await tx.exam.update({ where: { id: current.id }, data, select: { id: true } })
+            : await tx.exam.create({ data: { ...data, createdBy: userId }, select: { id: true } });
+          if (current) {
+            await tx.examGroup.deleteMany({ where: { examId: saved.id } });
+            await tx.examCycle.deleteMany({ where: { examId: saved.id } });
+          }
+          if (dto.cycles.length) {
+            await tx.examCycle.createMany({
+              data: dto.cycles.map((cycle) => ({
+                examId: saved.id,
+                cycleId: cycle.cycleId,
+                allGroups: cycle.allGroups,
+              })),
+            });
+            const groups = dto.cycles.flatMap((cycle) =>
+              cycle.groupIds.map((cycleGroupId) => ({
+                examId: saved.id,
+                cycleId: cycle.cycleId,
+                cycleGroupId,
+              })),
+            );
+            if (groups.length) {
+              await tx.examGroup.createMany({ data: groups });
+            }
+          }
+          const result = await tx.exam.findUniqueOrThrow({
+            where: { id: saved.id },
+            select: examSelect,
+          });
+          await this.audit.log(
+            {
+              module: 'EXAMS',
+              action: current ? 'UPDATE' : 'CREATE',
+              entity: 'Exam',
+              entityId: saved.id,
+              previousData: current ? this.snapshot(current) : undefined,
+              newData: this.snapshot(result),
+              description: current ? 'Evaluación actualizada.' : 'Evaluación creada.',
+              performedBy: userId,
+            },
+            tx,
+          );
+          return this.serialize(result);
+        },
+        { isolationLevel: 'Serializable' },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        ['P2002', 'P2034'].includes(error.code)
+      ) {
+        throw new ConflictException(
+          'La evaluación cambió durante la operación. Vuelve a consultar.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  async changeStatus(id: number, dto: ChangeExamStatusDto, userId: string) {
+    const reason = dto.reason.trim();
+    if (reason.length < 3 || reason.length > 1000) {
+      throw new BadRequestException('Ingresa un motivo válido.');
+    }
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const current = await tx.exam.findUnique({ where: { id }, select: examSelect });
+          if (!current) {
+            throw new NotFoundException('La evaluación no existe.');
+          }
+          if (current.status === dto.status) {
+            return this.serialize(current);
+          }
+          const counts = await tx.examParticipant.groupBy({
+            by: ['status'],
+            where: { examId: id },
+            _count: { _all: true },
+          });
+          const participantCount = counts.reduce((sum, row) => sum + row._count._all, 0);
+          const activeParticipantCount = counts
+            .filter((row) => row.status !== 'CANCELLED')
+            .reduce((sum, row) => sum + row._count._all, 0);
+          const pendingGradeCount =
+            dto.status === 'CLOSED'
+              ? await tx.examParticipant.count({
+                  where: {
+                    examId: id,
+                    OR: [
+                      { status: 'REGISTERED' },
+                      {
+                        status: 'ATTENDED',
+                        OR: [
+                          { score: null },
+                          { correctAnswers: null },
+                          { incorrectAnswers: null },
+                          { blankAnswers: null },
+                          { gradedAt: null },
+                          { gradedBy: null },
+                        ],
+                      },
+                    ],
+                  },
+                })
+              : 0;
+          validateExamTransition(current.status, dto.status, {
+            participantCount,
+            activeParticipantCount,
+            pendingGradeCount,
+            hasScope: current.cycles.length > 0,
+            allowsExternal: current.allowsExternal,
+          });
+          if (dto.status === 'OPEN') {
+            await this.validateScope(
+              tx,
+              {
+                academicPeriodId: current.academicPeriodId,
+                subjectId: current.subjectId,
+                cycles: current.cycles.map((cycle) => ({
+                  cycleId: cycle.cycleId,
+                  allGroups: cycle.allGroups,
+                  groupIds: cycle.groups.map((group) => group.cycleGroupId),
+                })),
+              },
+              current.examDate,
+            );
+            const period = await tx.academicPeriod.findUniqueOrThrow({
+              where: { id: current.academicPeriodId },
+              select: { status: true },
+            });
+            if (period.status !== 'ACTIVE') {
+              throw new ConflictException('El periodo debe estar activo para abrir inscripciones.');
+            }
+          }
+          const saved = await tx.exam.update({
+            where: { id },
+            data: { status: dto.status },
+            select: examSelect,
+          });
+          await this.audit.log(
+            {
+              module: 'EXAMS',
+              action:
+                dto.status === 'CANCELLED'
+                  ? 'CANCEL'
+                  : dto.status === 'CLOSED'
+                    ? 'CLOSE'
+                    : current.status === 'CLOSED'
+                      ? 'REOPEN'
+                      : 'UPDATE',
+              entity: 'Exam',
+              entityId: id,
+              previousData: { status: current.status },
+              newData: { status: saved.status, reason },
+              description: 'Estado de evaluación actualizado.',
+              performedBy: userId,
+            },
+            tx,
+          );
+          return this.serialize(saved);
+        },
+        { isolationLevel: 'Serializable' },
+      );
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
+        throw new ConflictException(
+          'La evaluación cambió durante la operación. Vuelve a consultar.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async validateScope(
+    tx: Prisma.TransactionClient,
+    dto: Pick<SaveExamDto, 'academicPeriodId' | 'subjectId' | 'cycles'>,
+    examDate: Date,
+  ) {
+    const period = await tx.academicPeriod.findUnique({
+      where: { id: dto.academicPeriodId },
+      select: { status: true, startDate: true, endDate: true },
+    });
+    if (!period) {
+      throw new NotFoundException('El periodo académico no existe.');
+    }
+    if (
+      !['PLANNED', 'ACTIVE'].includes(period.status) ||
+      examDate < period.startDate ||
+      examDate > period.endDate
+    ) {
+      throw new ConflictException(
+        'La fecha debe pertenecer a un periodo académico activo o planificado.',
+      );
+    }
+    if (dto.subjectId != null) {
+      const subject = await tx.subject.findUnique({
+        where: { id: dto.subjectId },
+        select: { isActive: true },
+      });
+      if (!subject?.isActive) {
+        throw new BadRequestException('El curso seleccionado no está disponible.');
+      }
+    }
+    const cycleIds = dto.cycles.map((cycle) => cycle.cycleId);
+    if (new Set(cycleIds).size !== cycleIds.length) {
+      throw new BadRequestException('No se permiten ciclos duplicados.');
+    }
+    if (!cycleIds.length) {
+      return;
+    }
+    const groupIds = dto.cycles.flatMap((cycle) => cycle.groupIds);
+    if (groupIds.length > 500 || new Set(groupIds).size !== groupIds.length) {
+      throw new BadRequestException('Se permiten hasta 500 grupos distintos por evaluación.');
+    }
+    const cycles = await tx.cycle.findMany({
+      where: {
+        id: { in: cycleIds },
+        academicPeriodId: dto.academicPeriodId,
+        status: { in: ['PLANNED', 'ACTIVE'] },
+        startDate: { lte: examDate },
+        endDate: { gte: examDate },
+      },
+      select: { id: true },
+    });
+    if (cycles.length !== cycleIds.length) {
+      throw new BadRequestException(
+        'Uno o más ciclos no pertenecen al periodo o no están disponibles en la fecha.',
+      );
+    }
+    const groups = groupIds.length
+      ? await tx.cycleGroup.findMany({
+          where: { id: { in: groupIds }, isActive: true },
+          select: { id: true, cycleId: true },
+        })
+      : [];
+    const groupCycles = new Map(groups.map((group) => [group.id, group.cycleId]));
+    for (const cycle of dto.cycles) {
+      if (cycle.allGroups === cycle.groupIds.length > 0) {
+        throw new BadRequestException(
+          'Selecciona el ciclo completo o sus grupos específicos, no ambos.',
+        );
+      }
+      if (cycle.groupIds.some((groupId) => groupCycles.get(groupId) !== cycle.cycleId)) {
+        throw new BadRequestException(
+          'Un grupo no pertenece al ciclo seleccionado o está inactivo.',
+        );
+      }
+    }
+  }
+
+  private parseFee(value: string) {
+    if (typeof value !== 'string' || !/^\d{1,10}(\.\d{1,2})?$/.test(value)) {
+      throw new BadRequestException('El costo de participación no es válido.');
+    }
+    return new Prisma.Decimal(value);
+  }
+
+  private snapshot(exam: ExamRecord) {
+    return {
+      academicPeriodId: exam.academicPeriodId,
+      title: exam.title,
+      examType: exam.examType,
+      examDate: formatDateOnly(exam.examDate),
+      status: exam.status,
+      subjectId: exam.subjectId,
+      totalQuestions: exam.totalQuestions,
+      pointsPerCorrect: exam.pointsPerCorrect.toString(),
+      pointsPerIncorrect: exam.pointsPerIncorrect.toString(),
+      pointsPerBlank: exam.pointsPerBlank.toString(),
+      defaultFee: exam.defaultFee.toFixed(2),
+      externalFee: exam.externalFee.toFixed(2),
+      allowsExternal: exam.allowsExternal,
+      observations: exam.observations,
+      cycles: exam.cycles.map((cycle) => ({
+        cycleId: cycle.cycleId,
+        allGroups: cycle.allGroups,
+        groupIds: cycle.groups.map((group) => group.cycleGroupId),
+      })),
+    };
+  }
+
+  private serialize(exam: ExamRecord) {
+    return {
+      ...exam,
+      examDate: formatDateOnly(exam.examDate),
+      defaultFee: exam.defaultFee.toFixed(2),
+      externalFee: exam.externalFee.toFixed(2),
+      pointsPerCorrect: exam.pointsPerCorrect.toString(),
+      pointsPerIncorrect: exam.pointsPerIncorrect.toString(),
+      pointsPerBlank: exam.pointsPerBlank.toString(),
+    };
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\subjects.controller.ts ==========
+
+import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Query } from '@nestjs/common';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+import { QuerySubjectsDto, SaveSubjectDto, SubjectStatusDto } from './dto/subject.dto';
+import { SubjectsService } from './subjects.service';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('exams/subjects')
+export class SubjectsController {
+  constructor(private readonly subjects: SubjectsService) {}
+
+  @Get()
+  findAll(@Query() dto: QuerySubjectsDto) {
+    return this.subjects.findAll(dto);
+  }
+
+  @Post()
+  create(@Body() dto: SaveSubjectDto, @CurrentUser() user: User) {
+    return this.subjects.save(null, dto, user.userId);
+  }
+
+  @Patch(':id')
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: SaveSubjectDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.subjects.save(id, dto, user.userId);
+  }
+
+  @Patch(':id/status')
+  changeStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: SubjectStatusDto,
+    @CurrentUser() user: User,
+  ) {
+    return this.subjects.changeStatus(id, dto.isActive, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\subjects.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+import { QuerySubjectsDto, SaveSubjectDto } from './dto/subject.dto';
+
+const subjectSelect = {
+  id: true,
+  name: true,
+  isActive: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.SubjectSelect;
+
+@Injectable()
+export class SubjectsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async findAll(dto: QuerySubjectsDto) {
+    const page = dto.page ?? 1;
+    const limit = dto.limit ?? 20;
+    const where: Prisma.SubjectWhereInput = {
+      isActive: dto.isActive,
+      ...(dto.search?.trim() ? { name: { contains: dto.search.trim(), mode: 'insensitive' } } : {}),
+    };
+    const [data, total] = await this.prisma.$transaction(
+      [
+        this.prisma.subject.findMany({
+          where,
+          select: subjectSelect,
+          orderBy: [{ name: 'asc' }, { id: 'asc' }],
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+        this.prisma.subject.count({ where }),
+      ],
+      { isolationLevel: 'RepeatableRead' },
+    );
+    const totalPages = Math.ceil(total / limit);
+    return {
+      data,
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+
+  async save(id: number | null, dto: SaveSubjectDto, userId: string) {
+    const name = dto.name.trim();
+    if (!name || name.length > 100) {
+      throw new BadRequestException('El nombre del curso no es válido.');
+    }
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const current =
+            id === null
+              ? null
+              : await tx.subject.findUnique({ where: { id }, select: subjectSelect });
+          if (id !== null && !current) {
+            throw new NotFoundException('El curso no existe.');
+          }
+          if (current?.name === name) {
+            return current;
+          }
+          const duplicate = await tx.subject.findFirst({
+            where: {
+              name: { equals: name, mode: 'insensitive' },
+              ...(id !== null ? { id: { not: id } } : {}),
+            },
+            select: { id: true },
+          });
+          if (duplicate) {
+            throw new ConflictException('Ya existe un curso con ese nombre.');
+          }
+          const saved = current
+            ? await tx.subject.update({
+                where: { id: current.id },
+                data: { name },
+                select: subjectSelect,
+              })
+            : await tx.subject.create({ data: { name }, select: subjectSelect });
+          await this.audit.log(
+            {
+              module: 'EXAMS',
+              action: current ? 'UPDATE' : 'CREATE',
+              entity: 'Subject',
+              entityId: saved.id,
+              previousData: current ? { name: current.name } : undefined,
+              newData: { name: saved.name },
+              description: current ? 'Curso actualizado.' : 'Curso creado.',
+              performedBy: userId,
+            },
+            tx,
+          );
+          return saved;
+        },
+        { isolationLevel: 'Serializable' },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        ['P2002', 'P2034'].includes(error.code)
+      ) {
+        throw new ConflictException(
+          'El curso cambió durante la operación o ya existe. Vuelve a consultar.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  async changeStatus(id: number, isActive: boolean, userId: string) {
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const current = await tx.subject.findUnique({ where: { id }, select: subjectSelect });
+          if (!current) {
+            throw new NotFoundException('El curso no existe.');
+          }
+          if (current.isActive === isActive) {
+            return current;
+          }
+          const saved = await tx.subject.update({
+            where: { id },
+            data: { isActive },
+            select: subjectSelect,
+          });
+          await this.audit.log(
+            {
+              module: 'EXAMS',
+              action: isActive ? 'RESTORE' : 'ARCHIVE',
+              entity: 'Subject',
+              entityId: id,
+              previousData: { isActive: current.isActive },
+              newData: { isActive },
+              description: isActive ? 'Curso restaurado.' : 'Curso archivado.',
+              performedBy: userId,
+            },
+            tx,
+          );
+          return saved;
+        },
+        { isolationLevel: 'Serializable' },
+      );
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
+        throw new ConflictException('El curso cambió durante la operación. Vuelve a consultar.');
+      }
+      throw error;
+    }
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\dto\exam.dto.ts ==========
+
+import { Type, Transform } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsBoolean,
+  IsEnum,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+  MinLength,
+  ValidateNested,
+} from 'class-validator';
+import { ExamStatus, ExamType } from '../../../generated/prisma/client';
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+
+const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
+
+export class ExamCycleInputDto {
+  @IsInt()
+  @Min(1)
+  cycleId!: number;
+
+  @IsBoolean()
+  allGroups!: boolean;
+
+  @IsArray()
+  @ArrayMaxSize(500)
+  @ArrayUnique()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  groupIds!: number[];
+}
+
+export class SaveExamDto {
+  @IsInt()
+  @Min(1)
+  academicPeriodId!: number;
+
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(150)
+  title!: string;
+
+  @IsEnum(ExamType)
+  examType!: ExamType;
+
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  examDate!: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  subjectId?: number | null;
+
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  totalQuestions!: number;
+
+  @IsString()
+  @Matches(/^\d{1,6}(\.\d{1,4})?$/)
+  pointsPerCorrect!: string;
+
+  @IsString()
+  @Matches(/^\d{1,6}(\.\d{1,4})?$/)
+  pointsPerIncorrect!: string;
+
+  @IsString()
+  @Matches(/^\d{1,6}(\.\d{1,4})?$/)
+  pointsPerBlank!: string;
+
+  @IsBoolean()
+  allowsExternal!: boolean;
+
+  @IsString()
+  @Matches(/^\d{1,10}(\.\d{1,2})?$/)
+  defaultFee!: string;
+
+  @IsString()
+  @Matches(/^\d{1,10}(\.\d{1,2})?$/)
+  externalFee!: string;
+
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @MaxLength(1000)
+  observations?: string | null;
+
+  @IsArray()
+  @ArrayMaxSize(100)
+  @ArrayUnique((item: ExamCycleInputDto) => item?.cycleId)
+  @ValidateNested({ each: true })
+  @Type(() => ExamCycleInputDto)
+  cycles!: ExamCycleInputDto[];
+}
+
+export class QueryExamsDto extends PaginationDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  academicPeriodId?: number;
+
+  @IsOptional()
+  @IsEnum(ExamType)
+  examType?: ExamType;
+
+  @IsOptional()
+  @IsEnum(ExamStatus)
+  status?: ExamStatus;
+}
+
+export class ChangeExamStatusDto {
+  @IsEnum(ExamStatus)
+  status!: ExamStatus;
+
+  @Transform(trim)
+  @IsString()
+  @MinLength(3)
+  @MaxLength(1000)
+  reason!: string;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\exams\dto\subject.dto.ts ==========
+
+import { Transform } from 'class-transformer';
+import { IsBoolean, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+
+export class SaveSubjectDto {
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  name!: string;
+}
+
+export class SubjectStatusDto {
+  @IsBoolean()
+  isActive!: boolean;
+}
+
+export class QuerySubjectsDto extends PaginationDto {
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    value === 'true' ? true : value === 'false' ? false : value,
+  )
+  @IsBoolean()
+  isActive?: boolean;
+}

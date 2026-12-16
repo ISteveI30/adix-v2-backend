@@ -1,4 +1,3 @@
-
 import { Transform, Type } from 'class-transformer';
 import {
   IsEnum,
@@ -17,10 +16,8 @@ import { AcademicPeriodStatus } from '../../../generated/prisma/client';
 import { PaginationDto } from '../../../common/dto/pagination.dto';
 
 export class CreateAcademicPeriodDto {
-  @Transform(({ value }) =>
-    typeof value === 'string'
-      ? value.trim().toUpperCase()
-      : value,
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim().toUpperCase() : value,
   )
   @IsString()
   @IsNotEmpty({ message: 'El código es obligatorio.' })
@@ -30,9 +27,7 @@ export class CreateAcademicPeriodDto {
   })
   code!: string;
 
-  @Transform(({ value }) =>
-    typeof value === 'string' ? value.trim() : value,
-  )
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
   @IsNotEmpty({ message: 'El nombre es obligatorio.' })
   @MaxLength(100)
@@ -64,10 +59,8 @@ export class CreateAcademicPeriodDto {
 
 export class UpdateAcademicPeriodDto {
   @ValidateIf((_, value) => value !== undefined)
-  @Transform(({ value }) =>
-    typeof value === 'string'
-      ? value.trim().toUpperCase()
-      : value,
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim().toUpperCase() : value,
   )
   @IsString()
   @IsNotEmpty()
@@ -78,9 +71,7 @@ export class UpdateAcademicPeriodDto {
   code?: string;
 
   @ValidateIf((_, value) => value !== undefined)
-  @Transform(({ value }) =>
-    typeof value === 'string' ? value.trim() : value,
-  )
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
   @IsNotEmpty()
   @MaxLength(100)

@@ -1,0 +1,640 @@
+﻿import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+
+import { PrismaService } from '../../src/database/prisma.service';
+import { AuditService } from '../../src/common/audit/audit.service';
+
+import { AttendanceRecoveriesService } from '../../src/modules/attendance/attendance-recoveries.service';
+
+import { ScheduleRecoveryDto } from '../../src/modules/attendance/dto/attendance-recovery.dto';
+
+import { parseAttendanceTime } from '../../src/modules/attendance/attendance-time.util';
+
+import { createTestDatabase } from './test-database';
+
+import {
+  createRecoveryFixture,
+  deleteRecoveryFixture,
+  type RecoveryFixture,
+} from './fixtures/attendance-recovery.fixture';
+
+describe('Attendance recoveries integration', () => {
+  let prisma: PrismaService;
+  let service: AttendanceRecoveriesService;
+  let fixture: RecoveryFixture | undefined;
+
+  const recoveryDate = '2026-12-14';
+
+  const now = new Date('2026-12-14T19:05:00.000Z');
+
+  beforeAll(async () => {
+    prisma = await createTestDatabase();
+
+    const audit = new AuditService(prisma);
+
+    service = new AttendanceRecoveriesService(prisma, audit);
+  });
+
+  beforeEach(async () => {
+    fixture = undefined;
+
+    fixture = await createRecoveryFixture(prisma);
+
+    jest.useFakeTimers({
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'performance',
+      ],
+    });
+
+    jest.setSystemTime(now);
+  });
+
+  afterEach(async () => {
+    jest.useRealTimers();
+
+    if (fixture) {
+      await deleteRecoveryFixture(prisma, fixture);
+    }
+  });
+
+  afterAll(async () => {
+    if (prisma) {
+      await prisma.$disconnect();
+    }
+  });
+
+  function getFixture(): RecoveryFixture {
+    if (!fixture) {
+      throw new Error('Fixture no disponible.');
+    }
+
+    return fixture;
+  }
+
+  function getDto(overrides: Partial<ScheduleRecoveryDto> = {}): ScheduleRecoveryDto {
+    const data = getFixture();
+
+    return {
+      attendanceId: data.attendances[0].id,
+      cycleId: data.cycle.id,
+      cycleGroupId: data.afternoonGroup.id,
+      shiftId: data.afternoonShift.id,
+      recoveryDate,
+
+      ...overrides,
+    };
+  }
+
+  it('programa y persiste una recuperaciÃ³n', async () => {
+    const data = getFixture();
+
+    const result = await service.schedule(getDto(), data.userId);
+
+    const saved = await prisma.attendanceRecovery.findUniqueOrThrow({
+      where: {
+        id: result.id,
+      },
+    });
+
+    expect(saved.status).toBe('PLANNED');
+    expect(saved.entryAt).toBeNull();
+    expect(saved.attendanceStatus).toBeNull();
+
+    expect(saved.attendanceId).toBe(data.attendances[0].id);
+
+    expect(saved.cycleGroupId).toBe(data.afternoonGroup.id);
+
+    expect(saved.scheduledEntryTime).toEqual(parseAttendanceTime('14:00'));
+
+    expect(saved.appliedToleranceMinutes).toBe(10);
+  });
+
+  it('confirma una recuperaciÃ³n y conserva la falta original', async () => {
+    const data = getFixture();
+
+    const planned = await service.schedule(getDto(), data.userId);
+
+    const completed = await service.confirm(planned.id, data.userId);
+
+    expect(completed.id).toBe(planned.id);
+    expect(completed.status).toBe('COMPLETED');
+    expect(completed.attendanceStatus).toBe('PRESENT');
+
+    const saved = await prisma.attendanceRecovery.findUniqueOrThrow({
+      where: {
+        id: planned.id,
+      },
+    });
+
+    const absence = await prisma.attendance.findUniqueOrThrow({
+      where: {
+        id: data.attendances[0].id,
+      },
+    });
+
+    expect(saved.entryAt).toEqual(now);
+    expect(saved.confirmedAt).toEqual(now);
+    expect(saved.confirmedBy).toBe(data.userId);
+
+    expect(absence.status).toBe('ABSENT');
+    expect(absence.entryAt).toBeNull();
+    expect(absence.registrationMethod).toBe('SYSTEM');
+  });
+
+  it('registra una recuperaciÃ³n inmediata como presente', async () => {
+    const data = getFixture();
+
+    const result = await service.registerImmediate(getDto(), data.userId);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(result.attendanceStatus).toBe('PRESENT');
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendanceId: data.attendances[0].id,
+      },
+    });
+
+    expect(total).toBe(1);
+  });
+
+  it('registra una recuperaciÃ³n inmediata como tardanza', async () => {
+    const data = getFixture();
+
+    const lateTime = new Date('2026-12-14T19:11:00.000Z');
+
+    jest.setSystemTime(lateTime);
+
+    const result = await service.registerImmediate(getDto(), data.userId);
+
+    expect(result.status).toBe('COMPLETED');
+    expect(result.attendanceStatus).toBe('LATE');
+
+    const saved = await prisma.attendanceRecovery.findUniqueOrThrow({
+      where: {
+        id: result.id,
+      },
+    });
+
+    expect(saved.entryAt).toEqual(lateTime);
+    expect(saved.attendanceStatus).toBe('LATE');
+  });
+
+  it('no crea recuperaciones inmediatas fuera del horario permitido', async () => {
+    const data = getFixture();
+
+    jest.setSystemTime(new Date('2026-12-14T18:00:00.000Z'));
+
+    await expect(service.registerImmediate(getDto(), data.userId)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendanceId: data.attendances[0].id,
+      },
+    });
+
+    expect(total).toBe(0);
+
+    const logs = await prisma.auditLog.count({
+      where: {
+        performedBy: data.userId,
+      },
+    });
+
+    expect(logs).toBe(0);
+  });
+
+  it('cancela una recuperaciÃ³n y conserva el motivo', async () => {
+    const data = getFixture();
+
+    const planned = await service.schedule(getDto(), data.userId);
+
+    await service.cancel(
+      planned.id,
+      {
+        reason: 'El estudiante solicitÃ³ un cambio.',
+      },
+      data.userId,
+    );
+
+    const saved = await prisma.attendanceRecovery.findUniqueOrThrow({
+      where: {
+        id: planned.id,
+      },
+    });
+
+    expect(saved.status).toBe('CANCELLED');
+
+    expect(saved.cancellationReason).toBe('El estudiante solicitÃ³ un cambio.');
+
+    expect(saved.cancelledBy).toBe(data.userId);
+    expect(saved.cancelledAt).toEqual(now);
+    expect(saved.entryAt).toBeNull();
+    expect(saved.confirmedAt).toBeNull();
+  });
+
+  it('reprograma una recuperaciÃ³n cancelada sin duplicarla', async () => {
+    const data = getFixture();
+
+    const planned = await service.schedule(getDto(), data.userId);
+
+    await service.cancel(
+      planned.id,
+      {
+        reason: 'Cambio de fecha.',
+      },
+      data.userId,
+    );
+
+    const rescheduled = await service.schedule(
+      getDto({
+        recoveryDate: '2026-12-15',
+      }),
+      data.userId,
+    );
+
+    expect(rescheduled.id).toBe(planned.id);
+    expect(rescheduled.status).toBe('PLANNED');
+    expect(rescheduled.recoveryDate).toBe('2026-12-15');
+
+    expect(rescheduled.cancellationReason).toBeNull();
+    expect(rescheduled.cancelledAt).toBeNull();
+    expect(rescheduled.cancelledBy).toBeNull();
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendanceId: data.attendances[0].id,
+      },
+    });
+
+    expect(total).toBe(1);
+  });
+
+  it('rechaza recuperar una tardanza', async () => {
+    const data = getFixture();
+
+    await prisma.attendance.update({
+      where: {
+        id: data.attendances[0].id,
+      },
+
+      data: {
+        status: 'LATE',
+        registrationMethod: 'BARCODE',
+
+        entryAt: new Date('2026-12-10T13:30:00.000Z'),
+      },
+    });
+
+    await expect(service.schedule(getDto(), data.userId)).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('rechaza una falta inexistente', async () => {
+    const data = getFixture();
+
+    await expect(
+      service.schedule(
+        getDto({
+          attendanceId: 2147483647,
+        }),
+        data.userId,
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('rechaza programaciones para fechas pasadas', async () => {
+    const data = getFixture();
+
+    await expect(
+      service.schedule(
+        getDto({
+          recoveryDate: '2026-12-12',
+        }),
+        data.userId,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('impide recuperar dos faltas en una misma sesiÃ³n', async () => {
+    const data = getFixture();
+
+    await service.schedule(getDto(), data.userId);
+
+    await expect(
+      service.schedule(
+        getDto({
+          attendanceId: data.attendances[1].id,
+        }),
+        data.userId,
+      ),
+    ).rejects.toThrow('horario superpuesto');
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendance: {
+          studentId: data.student.id,
+        },
+      },
+    });
+
+    expect(total).toBe(1);
+  });
+
+  it('permite dos recuperaciones en horarios diferentes', async () => {
+    const data = getFixture();
+
+    jest.setSystemTime(new Date('2026-12-14T12:00:00.000Z'));
+
+    await service.schedule(
+      getDto({
+        shiftId: data.morningShift.id,
+        cycleGroupId: data.morningGroup.id,
+      }),
+      data.userId,
+    );
+
+    await service.schedule(
+      getDto({
+        attendanceId: data.attendances[1].id,
+      }),
+      data.userId,
+    );
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendance: {
+          studentId: data.student.id,
+        },
+
+        status: 'PLANNED',
+      },
+    });
+
+    expect(total).toBe(2);
+  });
+
+  it('permite una asistencia ordinaria y una recuperaciÃ³n independiente', async () => {
+    const data = getFixture();
+
+    const ordinary = await prisma.attendance.create({
+      data: {
+        studentId: data.student.id,
+        enrollmentId: data.enrollment.id,
+        actualShiftId: data.morningShift.id,
+
+        attendanceDate: new Date('2026-12-14T00:00:00.000Z'),
+
+        entryAt: new Date('2026-12-14T12:55:00.000Z'),
+
+        status: 'PRESENT',
+        registrationMethod: 'BARCODE',
+
+        scheduledEarlyEntryTime: parseAttendanceTime('06:30'),
+
+        scheduledEntryTime: parseAttendanceTime('08:00'),
+
+        scheduledExitTime: parseAttendanceTime('13:00'),
+
+        appliedToleranceMinutes: 10,
+        registeredBy: data.userId,
+      },
+    });
+
+    const result = await service.registerImmediate(getDto(), data.userId);
+
+    expect(result.status).toBe('COMPLETED');
+
+    const saved = await prisma.attendance.findUniqueOrThrow({
+      where: {
+        id: ordinary.id,
+      },
+    });
+
+    expect(saved.status).toBe('PRESENT');
+    expect(saved.registrationMethod).toBe('BARCODE');
+
+    const total = await prisma.attendance.count({
+      where: {
+        studentId: data.student.id,
+      },
+    });
+
+    expect(total).toBe(3);
+  });
+
+  it('no duplica la confirmaciÃ³n de una recuperaciÃ³n completada', async () => {
+    const data = getFixture();
+
+    const planned = await service.schedule(getDto(), data.userId);
+
+    const first = await service.confirm(planned.id, data.userId);
+
+    const second = await service.confirm(planned.id, data.userId);
+
+    expect(second).toEqual(first);
+
+    const logs = await prisma.auditLog.count({
+      where: {
+        entity: 'AttendanceRecovery',
+        entityId: planned.id,
+        action: 'UPDATE',
+        performedBy: data.userId,
+      },
+    });
+
+    expect(logs).toBe(1);
+  });
+
+  it('impide cancelar una recuperaciÃ³n completada', async () => {
+    const data = getFixture();
+
+    const result = await service.registerImmediate(getDto(), data.userId);
+
+    await expect(
+      service.cancel(
+        result.id,
+        {
+          reason: 'Intento de cancelaciÃ³n.',
+        },
+        data.userId,
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    const saved = await prisma.attendanceRecovery.findUniqueOrThrow({
+      where: {
+        id: result.id,
+      },
+    });
+
+    expect(saved.status).toBe('COMPLETED');
+  });
+
+  it('conserva la auditorÃ­a de programaciÃ³n, cancelaciÃ³n y reprogramaciÃ³n', async () => {
+    const data = getFixture();
+
+    const planned = await service.schedule(getDto(), data.userId);
+
+    await service.cancel(
+      planned.id,
+      {
+        reason: 'Cambio solicitado.',
+      },
+      data.userId,
+    );
+
+    await service.schedule(
+      getDto({
+        recoveryDate: '2026-12-15',
+      }),
+      data.userId,
+    );
+
+    const logs = await prisma.auditLog.findMany({
+      where: {
+        entity: 'AttendanceRecovery',
+        entityId: planned.id,
+        performedBy: data.userId,
+      },
+
+      orderBy: {
+        id: 'asc',
+      },
+    });
+
+    expect(logs.map((log) => log.action)).toEqual(['CREATE', 'CANCEL', 'UPDATE']);
+
+    expect(logs[1].previousData).not.toBeNull();
+    expect(logs[1].newData).not.toBeNull();
+
+    expect(logs[2].previousData).not.toBeNull();
+    expect(logs[2].newData).not.toBeNull();
+  });
+
+  it('impide programaciones concurrentes para la misma falta', async () => {
+    const data = getFixture();
+
+    const results = await Promise.allSettled([
+      service.schedule(getDto(), data.userId),
+
+      service.schedule(getDto(), data.userId),
+    ]);
+
+    const successful = results.filter((result) => result.status === 'fulfilled');
+
+    expect(successful.length).toBeGreaterThanOrEqual(1);
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendanceId: data.attendances[0].id,
+      },
+    });
+
+    expect(total).toBe(1);
+  });
+
+  it('impide recuperaciones concurrentes en horarios superpuestos', async () => {
+    const data = getFixture();
+
+    const results = await Promise.allSettled([
+      service.schedule(getDto(), data.userId),
+
+      service.schedule(
+        getDto({
+          attendanceId: data.attendances[1].id,
+        }),
+        data.userId,
+      ),
+    ]);
+
+    const successful = results.filter((result) => result.status === 'fulfilled');
+
+    const rejected = results.filter((result) => result.status === 'rejected');
+
+    expect(successful).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    const total = await prisma.attendanceRecovery.count({
+      where: {
+        attendance: {
+          studentId: data.student.id,
+        },
+
+        status: 'PLANNED',
+      },
+    });
+
+    expect(total).toBe(1);
+  });
+
+  it('impide confirmaciones concurrentes duplicadas', async () => {
+    const data = getFixture();
+
+    const planned = await service.schedule(getDto(), data.userId);
+
+    const results = await Promise.allSettled([
+      service.confirm(planned.id, data.userId),
+
+      service.confirm(planned.id, data.userId),
+    ]);
+
+    const successful = results.filter((result) => result.status === 'fulfilled');
+
+    expect(successful.length).toBeGreaterThanOrEqual(1);
+
+    const saved = await prisma.attendanceRecovery.findUniqueOrThrow({
+      where: {
+        id: planned.id,
+      },
+    });
+
+    expect(saved.status).toBe('COMPLETED');
+
+    const logs = await prisma.auditLog.count({
+      where: {
+        entity: 'AttendanceRecovery',
+        entityId: planned.id,
+        action: 'UPDATE',
+        performedBy: data.userId,
+      },
+    });
+
+    expect(logs).toBe(1);
+  });
+
+  it('revierte la programaciÃ³n si falla la auditorÃ­a', async () => {
+    const data = getFixture();
+
+    const audit = new AuditService(prisma);
+
+    const isolatedService = new AttendanceRecoveriesService(prisma, audit);
+
+    const auditSpy = jest
+      .spyOn(audit, 'log')
+      .mockRejectedValueOnce(new Error('Error de auditorÃ­a simulado'));
+
+    try {
+      await expect(isolatedService.schedule(getDto(), data.userId)).rejects.toThrow(
+        'Error de auditorÃ­a simulado',
+      );
+
+      const total = await prisma.attendanceRecovery.count({
+        where: {
+          attendanceId: data.attendances[0].id,
+        },
+      });
+
+      expect(total).toBe(0);
+    } finally {
+      auditSpy.mockRestore();
+    }
+  });
+});
+

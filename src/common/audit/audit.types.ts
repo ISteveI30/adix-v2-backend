@@ -1,8 +1,4 @@
-import {
-  AuditAction,
-  AuditModule,
-  Prisma,
-} from '../../generated/prisma/client';
+import { AuditAction, AuditModule, Prisma } from '../../generated/prisma/client';
 
 export interface CreateAuditLogInput {
   module: AuditModule;

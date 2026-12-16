@@ -1,10 +1,4 @@
-import {
-  toMoney,
-  sumMoney,
-  formatMoney,
-  isPositiveMoney,
-  isNegativeMoney,
-} from './money.util';
+import { toMoney, sumMoney, formatMoney, isPositiveMoney, isNegativeMoney } from './money.util';
 
 describe('Money utilities', () => {
   it('should add decimals accurately', () => {
@@ -14,10 +8,7 @@ describe('Money utilities', () => {
   });
 
   it('should calculate a pending balance', () => {
-    const result = toMoney('1200')
-      .minus('100')
-      .plus('15')
-      .minus('300');
+    const result = toMoney('1200').minus('100').plus('15').minus('300');
 
     expect(formatMoney(result)).toBe('815.00');
   });

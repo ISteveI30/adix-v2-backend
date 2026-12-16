@@ -1,0 +1,2632 @@
+﻿
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payment-distribution.util.spec.ts ==========
+
+import { distributePayment, parsePaymentAmount } from './payment-distribution.util';
+
+describe('Payment distribution', () => {
+  it('distribuye un pago completo', () => {
+    const result = distributePayment(
+      [
+        {
+          accountReceivableId: 1,
+          amount: '400.00',
+        },
+      ],
+      [
+        {
+          paymentMethodId: 1,
+          amount: '400.00',
+        },
+      ],
+    );
+
+    expect(result.total.toFixed(2)).toBe('400.00');
+
+    expect(result.payments[0].allocations[0].amount.toFixed(2)).toBe('400.00');
+  });
+
+  it('distribuye un pago mixto entre obligaciones', () => {
+    const result = distributePayment(
+      [
+        {
+          accountReceivableId: 4,
+          amount: '15.00',
+        },
+        {
+          accountReceivableId: 11,
+          amount: '200.00',
+        },
+      ],
+      [
+        {
+          paymentMethodId: 1,
+          amount: '100.00',
+        },
+        {
+          paymentMethodId: 2,
+          amount: '115.00',
+        },
+      ],
+    );
+
+    expect(result.total.toFixed(2)).toBe('215.00');
+
+    expect(
+      result.payments[0].allocations.map((item) => ({
+        id: item.accountReceivableId,
+        amount: item.amount.toFixed(2),
+      })),
+    ).toEqual([
+      { id: 4, amount: '15.00' },
+      { id: 11, amount: '85.00' },
+    ]);
+
+    expect(
+      result.payments[1].allocations.map((item) => ({
+        id: item.accountReceivableId,
+        amount: item.amount.toFixed(2),
+      })),
+    ).toEqual([{ id: 11, amount: '115.00' }]);
+  });
+
+  it('distribuye centavos sin diferencias', () => {
+    const result = distributePayment(
+      [
+        {
+          accountReceivableId: 1,
+          amount: '0.01',
+        },
+        {
+          accountReceivableId: 2,
+          amount: '0.02',
+        },
+      ],
+      [
+        {
+          paymentMethodId: 1,
+          amount: '0.03',
+        },
+      ],
+    );
+
+    expect(result.total.toFixed(2)).toBe('0.03');
+
+    expect(result.payments[0].allocations).toHaveLength(2);
+  });
+
+  it('rechaza métodos que no coinciden con los abonos', () => {
+    expect(() =>
+      distributePayment(
+        [
+          {
+            accountReceivableId: 1,
+            amount: '100.00',
+          },
+        ],
+        [
+          {
+            paymentMethodId: 1,
+            amount: '90.00',
+          },
+        ],
+      ),
+    ).toThrow();
+  });
+
+  it('rechaza obligaciones duplicadas', () => {
+    expect(() =>
+      distributePayment(
+        [
+          {
+            accountReceivableId: 1,
+            amount: '50.00',
+          },
+          {
+            accountReceivableId: 1,
+            amount: '50.00',
+          },
+        ],
+        [
+          {
+            paymentMethodId: 1,
+            amount: '100.00',
+          },
+        ],
+      ),
+    ).toThrow();
+  });
+
+  it('rechaza una operación sin obligaciones', () => {
+    expect(() =>
+      distributePayment(
+        [],
+        [
+          {
+            paymentMethodId: 1,
+            amount: '100.00',
+          },
+        ],
+      ),
+    ).toThrow();
+  });
+
+  it('rechaza una operación sin métodos', () => {
+    expect(() =>
+      distributePayment(
+        [
+          {
+            accountReceivableId: 1,
+            amount: '100.00',
+          },
+        ],
+        [],
+      ),
+    ).toThrow();
+  });
+
+  it.each(['0', '-10', '10.123', 'abc', 'NaN', 'Infinity', '10000000000.00'])(
+    'rechaza el importe inválido %s',
+    (amount) => {
+      expect(() => parsePaymentAmount(amount)).toThrow();
+    },
+  );
+});
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payment-distribution.util.ts ==========
+
+import { BadRequestException } from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+type RequestedAllocation = {
+  accountReceivableId: number;
+  amount: string;
+};
+
+type RequestedMethod = {
+  paymentMethodId: number;
+  amount: string;
+  reference?: string;
+};
+
+const MAX_AMOUNT = new Prisma.Decimal('9999999999.99');
+
+export function parsePaymentAmount(value: string) {
+  if (!/^\d{1,10}(\.\d{1,2})?$/.test(value)) {
+    throw new BadRequestException('El importe del pago no es válido.');
+  }
+
+  const amount = new Prisma.Decimal(value);
+
+  if (!amount.isFinite() || amount.lte(0) || amount.gt(MAX_AMOUNT) || amount.decimalPlaces() > 2) {
+    throw new BadRequestException(
+      'Los importes deben ser mayores a cero y tener hasta dos decimales.',
+    );
+  }
+
+  return amount;
+}
+
+export function distributePayment(allocations: RequestedAllocation[], methods: RequestedMethod[]) {
+  if (!allocations.length || !methods.length) {
+    throw new BadRequestException('Selecciona las obligaciones y métodos de pago.');
+  }
+
+  const uniqueIds = new Set(allocations.map((item) => item.accountReceivableId));
+
+  if (uniqueIds.size !== allocations.length) {
+    throw new BadRequestException('No se permiten obligaciones duplicadas.');
+  }
+
+  const requested = allocations.map((item) => ({
+    accountReceivableId: item.accountReceivableId,
+    amount: parsePaymentAmount(item.amount),
+  }));
+
+  const paymentMethods = methods.map((item) => ({
+    paymentMethodId: item.paymentMethodId,
+    amount: parsePaymentAmount(item.amount),
+    reference: item.reference?.trim() || null,
+  }));
+
+  const allocationTotal = requested.reduce(
+    (sum, item) => sum.plus(item.amount),
+    new Prisma.Decimal(0),
+  );
+
+  const paymentTotal = paymentMethods.reduce(
+    (sum, item) => sum.plus(item.amount),
+    new Prisma.Decimal(0),
+  );
+
+  if (!allocationTotal.equals(paymentTotal)) {
+    throw new BadRequestException('Los métodos de pago deben sumar el total de los abonos.');
+  }
+
+  if (paymentTotal.gt(MAX_AMOUNT)) {
+    throw new BadRequestException('El total de la operación supera el importe permitido.');
+  }
+
+  const remaining = requested.map((item) => ({
+    ...item,
+    remainingAmount: item.amount,
+  }));
+
+  let allocationIndex = 0;
+
+  const distributed = paymentMethods.map((method) => {
+    let available = method.amount;
+
+    const methodAllocations: {
+      accountReceivableId: number;
+      amount: Prisma.Decimal;
+    }[] = [];
+
+    while (available.gt(0)) {
+      const obligation = remaining[allocationIndex];
+
+      if (!obligation) {
+        throw new Error('No se pudo distribuir el importe del pago.');
+      }
+
+      const assigned = Prisma.Decimal.min(available, obligation.remainingAmount);
+
+      methodAllocations.push({
+        accountReceivableId: obligation.accountReceivableId,
+
+        amount: assigned,
+      });
+
+      available = available.minus(assigned);
+
+      obligation.remainingAmount = obligation.remainingAmount.minus(assigned);
+
+      if (obligation.remainingAmount.isZero()) {
+        allocationIndex++;
+      }
+    }
+
+    return {
+      ...method,
+      allocations: methodAllocations,
+    };
+  });
+
+  if (remaining.some((item) => !item.remainingAmount.isZero())) {
+    throw new Error('La distribución de pagos quedó incompleta.');
+  }
+
+  return {
+    total: paymentTotal,
+    requested,
+    payments: distributed,
+  };
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payment-history.controller.ts ==========
+
+import { Controller, Get, Query } from '@nestjs/common';
+
+import { QueryPaymentsDto } from './dto/query-payments.dto';
+
+import { PaymentHistoryService } from './payment-history.service';
+
+@Controller('payments')
+export class PaymentHistoryController {
+  constructor(private readonly historyService: PaymentHistoryService) {}
+
+  @Get('history')
+  findAll(@Query() dto: QueryPaymentsDto) {
+    return this.historyService.findAll(dto);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payment-history.service.ts ==========
+
+import { BadRequestException, Injectable } from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+
+import { parseDateOnly } from '../../common/utils/date.util';
+
+import { PaymentHistoryStatus, QueryPaymentsDto } from './dto/query-payments.dto';
+
+type PaymentHistoryRow = {
+  operationCode: string;
+  receiptNumber: string;
+  paymentDate: string;
+  studentId: number;
+  studentCode: string;
+  firstNames: string;
+  lastNames: string;
+  dni: string | null;
+  methods: string[];
+  total: string;
+  reversedTotal: string;
+  netTotal: string;
+
+  status: 'REGISTERED' | 'REVERSED' | 'PARTIALLY_REVERSED';
+};
+
+type PaymentHistoryResult = {
+  total: number;
+  data: PaymentHistoryRow[];
+};
+
+@Injectable()
+export class PaymentHistoryService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async findAll(dto: QueryPaymentsDto) {
+    const page = dto.page ?? 1;
+    const limit = dto.limit ?? 20;
+    const offset = (page - 1) * limit;
+
+    if (dto.dateFrom) {
+      parseDateOnly(dto.dateFrom);
+    }
+
+    if (dto.dateTo) {
+      parseDateOnly(dto.dateTo);
+    }
+
+    if (dto.dateFrom && dto.dateTo && dto.dateFrom > dto.dateTo) {
+      throw new BadRequestException('La fecha inicial no puede superar la fecha final.');
+    }
+
+    const conditions: Prisma.Sql[] = [Prisma.sql`p.type = 'PAYMENT'`];
+
+    if (dto.dateFrom) {
+      conditions.push(
+        Prisma.sql`
+          p.payment_date >= ${dto.dateFrom}::date
+        `,
+      );
+    }
+
+    if (dto.dateTo) {
+      conditions.push(
+        Prisma.sql`
+          p.payment_date <= ${dto.dateTo}::date
+        `,
+      );
+    }
+
+    if (dto.search?.trim()) {
+      const terms = dto.search.trim().toLowerCase().split(/\s+/);
+
+      for (const term of terms) {
+        conditions.push(
+          Prisma.sql`
+            STRPOS(
+              LOWER(
+                CONCAT_WS(
+                  ' ',
+                  s.code,
+                  s.dni,
+                  s.first_names,
+                  s.last_names,
+                  p.receipt_number
+                )
+              ),
+              ${term}
+            ) > 0
+          `,
+        );
+      }
+    }
+
+    const methodCondition = dto.paymentMethodId
+      ? Prisma.sql`
+          HAVING BOOL_OR(
+            p.payment_method_id = ${dto.paymentMethodId}
+          )
+        `
+      : Prisma.empty;
+
+    const statusCondition =
+      dto.status && dto.status !== PaymentHistoryStatus.ALL
+        ? Prisma.sql`
+            WHERE status = ${dto.status}
+          `
+        : Prisma.empty;
+
+    const [result] = await this.prisma.$queryRaw<PaymentHistoryResult[]>`
+        WITH grouped_operations AS (
+          SELECT
+            p.operation_code,
+            p.receipt_number,
+            p.payment_date,
+            MIN(p.id) AS first_payment_id,
+
+            s.id AS student_id,
+            s.code AS student_code,
+            s.first_names,
+            s.last_names,
+            s.dni,
+
+            ARRAY_AGG(
+              DISTINCT pm.name
+              ORDER BY pm.name
+            ) AS methods,
+
+            SUM(p.amount) AS total,
+
+            COALESCE(
+              SUM(r.amount),
+              0
+            ) AS reversed_total
+
+          FROM payments p
+
+          INNER JOIN students s
+            ON s.id = p.student_id
+
+          INNER JOIN payment_methods pm
+            ON pm.id = p.payment_method_id
+
+          LEFT JOIN payments r
+            ON r.original_payment_id = p.id
+            AND r.type = 'REVERSAL'
+
+          WHERE ${Prisma.join(conditions, ' AND ')}
+
+          GROUP BY
+            p.operation_code,
+            p.receipt_number,
+            p.payment_date,
+            s.id,
+            s.code,
+            s.first_names,
+            s.last_names,
+            s.dni
+
+          ${methodCondition}
+        ),
+
+        classified_operations AS (
+          SELECT
+            *,
+
+            total - reversed_total AS net_total,
+
+            CASE
+              WHEN reversed_total = 0
+                THEN 'REGISTERED'
+
+              WHEN reversed_total = total
+                THEN 'REVERSED'
+
+              ELSE 'PARTIALLY_REVERSED'
+            END AS status
+
+          FROM grouped_operations
+        ),
+
+        filtered_operations AS (
+          SELECT *
+          FROM classified_operations
+
+          ${statusCondition}
+        ),
+
+        paginated_operations AS (
+          SELECT *
+          FROM filtered_operations
+
+          ORDER BY
+            payment_date DESC,
+            first_payment_id DESC
+
+          LIMIT ${limit}
+          OFFSET ${offset}
+        )
+
+        SELECT
+          (
+            SELECT COUNT(*)::integer
+            FROM filtered_operations
+          ) AS total,
+
+          COALESCE(
+            (
+              SELECT JSONB_AGG(
+                JSONB_BUILD_OBJECT(
+                  'operationCode',
+                    operation_code,
+
+                  'receiptNumber',
+                    receipt_number,
+
+                  'paymentDate',
+                    payment_date,
+
+                  'studentId',
+                    student_id,
+
+                  'studentCode',
+                    student_code,
+
+                  'firstNames',
+                    first_names,
+
+                  'lastNames',
+                    last_names,
+
+                  'dni',
+                    dni,
+
+                  'methods',
+                    methods,
+
+                  'total',
+                    ROUND(total, 2)::text,
+
+                  'reversedTotal',
+                    ROUND(reversed_total, 2)::text,
+
+                  'netTotal',
+                    ROUND(net_total, 2)::text,
+
+                  'status',
+                    status
+                )
+
+                ORDER BY
+                  payment_date DESC,
+                  first_payment_id DESC
+              )
+
+              FROM paginated_operations
+            ),
+
+            '[]'::jsonb
+          ) AS data
+      `;
+
+    const total = result?.total ?? 0;
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      data: result?.data ?? [],
+
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payment-reversal.controller.ts ==========
+
+import { Body, Controller, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+
+import { ReversePaymentDto } from './dto/reverse-payment.dto';
+
+import { PaymentReversalService } from './payment-reversal.service';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('payments')
+export class PaymentReversalController {
+  constructor(private readonly reversalService: PaymentReversalService) {}
+
+  @Post('operations/:operationCode/reverse')
+  reverse(
+    @Param(
+      'operationCode',
+      new ParseUUIDPipe({
+        version: '4',
+      }),
+    )
+    operationCode: string,
+
+    @Body()
+    dto: ReversePaymentDto,
+
+    @CurrentUser()
+    user: User,
+  ) {
+    return this.reversalService.reverse(operationCode, dto, user.userId);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payment-reversal.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { randomUUID } from 'node:crypto';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+
+import { AuditService } from '../../common/audit/audit.service';
+
+import { todayDateOnly } from '../../common/utils/date.util';
+
+import { getReceivableBalances } from '../../common/utils/receivable-balance.util';
+
+import { ReversePaymentDto } from './dto/reverse-payment.dto';
+
+@Injectable()
+export class PaymentReversalService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async reverse(operationCode: string, dto: ReversePaymentDto, userId: string) {
+    const reason = dto.reason.trim();
+
+    if (reason.length < 3 || reason.length > 1000) {
+      throw new BadRequestException('Ingresa un motivo de extorno válido.');
+    }
+
+    const originalOperationCode = operationCode.toLowerCase();
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const payments = await tx.payment.findMany({
+            where: {
+              operationCode: originalOperationCode,
+              type: 'PAYMENT',
+            },
+
+            select: {
+              id: true,
+              studentId: true,
+              receiptNumber: true,
+              paymentMethodId: true,
+              amount: true,
+              reference: true,
+              createdAt: true,
+
+              reversal: {
+                select: {
+                  id: true,
+                  operationCode: true,
+                  receiptNumber: true,
+                  amount: true,
+                  paymentDate: true,
+                  reversalReason: true,
+                  type: true,
+                },
+              },
+
+              allocations: {
+                select: {
+                  accountReceivableId: true,
+                  amount: true,
+
+                  accountReceivable: {
+                    select: {
+                      id: true,
+                      studentId: true,
+                      enrollmentId: true,
+                      concept: true,
+                      description: true,
+                      status: true,
+                    },
+                  },
+                },
+              },
+            },
+
+            orderBy: {
+              id: 'asc',
+            },
+          });
+
+          if (!payments.length) {
+            throw new NotFoundException('El comprobante no existe.');
+          }
+
+          const first = payments[0];
+
+          const total = payments.reduce(
+            (sum, payment) => sum.plus(payment.amount),
+
+            new Prisma.Decimal(0),
+          );
+
+          const invalidOperation = payments.some(
+            (payment) =>
+              payment.studentId !== first.studentId ||
+              payment.receiptNumber !== first.receiptNumber ||
+              payment.amount.lte(0),
+          );
+
+          if (invalidOperation) {
+            throw new ConflictException('La operación presenta inconsistencias.');
+          }
+
+          const existingReversals = payments
+            .map((payment) => payment.reversal)
+            .filter((reversal) => reversal !== null);
+
+          if (existingReversals.length > 0) {
+            if (existingReversals.length !== payments.length) {
+              throw new ConflictException(
+                'El comprobante presenta un extorno parcial. Requiere revisión.',
+              );
+            }
+
+            const existing = existingReversals[0];
+
+            const validRepeatedReversal = payments.every(
+              (payment) =>
+                payment.reversal !== null &&
+                payment.reversal.type === 'REVERSAL' &&
+                payment.reversal.operationCode === existing.operationCode &&
+                payment.reversal.receiptNumber === existing.receiptNumber &&
+                payment.reversal.amount.equals(payment.amount) &&
+                payment.reversal.reversalReason === reason,
+            );
+
+            if (!validRepeatedReversal) {
+              throw new ConflictException('El comprobante ya fue extornado.');
+            }
+
+            return {
+              operationCode: originalOperationCode,
+
+              reversalOperationCode: existing.operationCode,
+
+              originalReceiptNumber: first.receiptNumber,
+
+              reversalReceiptNumber: existing.receiptNumber,
+
+              studentId: first.studentId,
+
+              reversalDate: existing.paymentDate,
+
+              reason,
+
+              total: total.toFixed(2),
+
+              status: 'REVERSED' as const,
+
+              repeated: true,
+            };
+          }
+
+          const affected = new Map<number, Prisma.Decimal>();
+
+          const tuitionEnrollmentIds = new Set<number>();
+
+          for (const payment of payments) {
+            if (!payment.allocations.length) {
+              throw new ConflictException('El pago no tiene obligaciones asignadas.');
+            }
+
+            const assignedTotal = payment.allocations.reduce(
+              (sum, allocation) => sum.plus(allocation.amount),
+
+              new Prisma.Decimal(0),
+            );
+
+            if (!assignedTotal.equals(payment.amount)) {
+              throw new ConflictException('El importe del pago no coincide con sus asignaciones.');
+            }
+
+            for (const allocation of payment.allocations) {
+              const receivable = allocation.accountReceivable;
+
+              if (receivable.studentId !== first.studentId) {
+                throw new ConflictException('Se encontró una obligación de otro estudiante.');
+              }
+
+              if (receivable.status !== 'ACTIVE') {
+                throw new ConflictException(
+                  `No se puede extornar "${receivable.description}" porque su obligación fue modificada.`,
+                );
+              }
+
+              if (allocation.amount.lte(0)) {
+                throw new ConflictException('Se encontró una asignación inválida.');
+              }
+
+              if (receivable.concept === 'TUITION' && receivable.enrollmentId !== null) {
+                tuitionEnrollmentIds.add(receivable.enrollmentId);
+              }
+
+              const current = affected.get(receivable.id) ?? new Prisma.Decimal(0);
+
+              affected.set(receivable.id, current.plus(allocation.amount));
+            }
+          }
+
+          const earliestPaymentDate = payments.reduce(
+            (earliest, payment) => (payment.createdAt < earliest ? payment.createdAt : earliest),
+
+            first.createdAt,
+          );
+
+          if (tuitionEnrollmentIds.size > 0) {
+            const financialHistory = await tx.enrollmentHistory.findFirst({
+              where: {
+                enrollmentId: {
+                  in: Array.from(tuitionEnrollmentIds),
+                },
+
+                action: {
+                  in: ['TRANSFERRED', 'RENEGOTIATED'],
+                },
+
+                createdAt: {
+                  gte: earliestPaymentDate,
+                },
+              },
+
+              select: {
+                id: true,
+              },
+            });
+
+            if (financialHistory) {
+              throw new ConflictException(
+                'El pago está relacionado con una renegociación o traslado posterior. Requiere revisión financiera.',
+              );
+            }
+          }
+
+          const adjustment = await tx.receivableAdjustment.findFirst({
+            where: {
+              accountReceivableId: {
+                in: Array.from(affected.keys()),
+              },
+
+              createdAt: {
+                gte: earliestPaymentDate,
+              },
+            },
+
+            select: {
+              id: true,
+            },
+          });
+
+          if (adjustment) {
+            throw new ConflictException(
+              'Las obligaciones tuvieron ajustes posteriores al pago. No se puede extornar automáticamente.',
+            );
+          }
+
+          const balances = await getReceivableBalances(tx, first.studentId);
+
+          const inconsistent = balances.some(
+            (item) =>
+              item.balance.lt(0) ||
+              item.netPaid.lt(0) ||
+              item.adjustedAmount.lt(0) ||
+              (item.status !== 'ACTIVE' && !item.balance.isZero()),
+          );
+
+          if (inconsistent) {
+            throw new ConflictException('El estudiante presenta inconsistencias económicas.');
+          }
+
+          const balancesById = new Map(balances.map((item) => [item.id, item]));
+
+          for (const [receivableId, amount] of affected) {
+            const balance = balancesById.get(receivableId);
+
+            if (!balance || balance.status !== 'ACTIVE') {
+              throw new ConflictException('Una obligación no está disponible para extorno.');
+            }
+
+            if (balance.netPaid.lt(amount)) {
+              throw new ConflictException(
+                'El importe a extornar supera el pago neto de una obligación.',
+              );
+            }
+
+            const newNetPaid = balance.netPaid.minus(amount);
+
+            const newBalance = balance.adjustedAmount.minus(newNetPaid);
+
+            if (newNetPaid.lt(0) || newBalance.lt(0) || newBalance.gt(balance.adjustedAmount)) {
+              throw new ConflictException('El extorno produciría un saldo inválido.');
+            }
+          }
+
+          const reversalOperationCode = randomUUID();
+
+          const reversalDate = todayDateOnly();
+
+          const [sequence] = await tx.$queryRaw<{ id: number }[]>`
+              SELECT nextval(
+                pg_get_serial_sequence(
+                  'payments',
+                  'id'
+                )
+              )::integer AS id
+            `;
+
+          const firstReversalId = sequence.id;
+
+          const reversalReceiptNumber = `EXT-${String(firstReversalId).padStart(8, '0')}`;
+
+          for (let index = 0; index < payments.length; index++) {
+            const original = payments[index];
+
+            const reversal = await tx.payment.create({
+              data: {
+                ...(index === 0 ? { id: firstReversalId } : {}),
+
+                operationCode: reversalOperationCode,
+
+                receiptNumber: reversalReceiptNumber,
+
+                studentId: original.studentId,
+
+                paymentMethodId: original.paymentMethodId,
+
+                originalPaymentId: original.id,
+
+                type: 'REVERSAL',
+
+                amount: original.amount,
+
+                paymentDate: reversalDate,
+
+                reference: original.reference,
+
+                reversalReason: reason,
+
+                performedBy: userId,
+              },
+
+              select: {
+                id: true,
+              },
+            });
+
+            await tx.paymentAllocation.createMany({
+              data: original.allocations.map((allocation) => ({
+                paymentId: reversal.id,
+
+                accountReceivableId: allocation.accountReceivableId,
+
+                amount: allocation.amount,
+              })),
+            });
+          }
+
+          await this.audit.log(
+            {
+              module: 'PAYMENTS',
+
+              action: 'REVERSE',
+
+              entity: 'Payment',
+
+              entityId: first.id,
+
+              previousData: {
+                operationCode: originalOperationCode,
+
+                receiptNumber: first.receiptNumber,
+
+                status: 'REGISTERED',
+
+                total: total.toFixed(2),
+              },
+
+              newData: {
+                operationCode: originalOperationCode,
+
+                reversalOperationCode,
+
+                reversalReceiptNumber,
+
+                status: 'REVERSED',
+
+                total: total.toFixed(2),
+
+                reason,
+
+                affectedReceivables: Array.from(affected.entries()).map(([id, amount]) => ({
+                  accountReceivableId: id,
+
+                  amount: amount.toFixed(2),
+                })),
+              },
+
+              description: `Extorno de ${first.receiptNumber}`,
+
+              performedBy: userId,
+            },
+            tx,
+          );
+
+          return {
+            operationCode: originalOperationCode,
+
+            reversalOperationCode,
+
+            originalReceiptNumber: first.receiptNumber,
+
+            reversalReceiptNumber,
+
+            studentId: first.studentId,
+
+            reversalDate,
+
+            reason,
+
+            total: total.toFixed(2),
+
+            status: 'REVERSED' as const,
+
+            repeated: false,
+          };
+        },
+
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 15000,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2034' || error.code === 'P2002')
+      ) {
+        throw new ConflictException(
+          'La operación cambió durante el extorno. Actualiza el comprobante y vuelve a intentarlo.',
+        );
+      }
+
+      throw error;
+    }
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payments.controller.ts ==========
+
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+
+import type { AuthenticatedRequest } from '../../common/guards/clerk-auth.guard';
+
+import { CreatePaymentDto } from './dto/create-payment.dto';
+import { PaymentsService } from './payments.service';
+
+type User = NonNullable<AuthenticatedRequest['authUser']>;
+
+@Controller('payments')
+export class PaymentsController {
+  constructor(private readonly service: PaymentsService) {}
+
+  @Post()
+  create(@Body() dto: CreatePaymentDto, @CurrentUser() user: User) {
+    return this.service.create(dto, user.userId);
+  }
+
+  @Get('operations/:operationCode')
+  findOperation(
+    @Param('operationCode', new ParseUUIDPipe({ version: '4' }))
+    operationCode: string,
+  ) {
+    return this.service.findOperation(operationCode);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payments.module.ts ==========
+
+import { Module } from '@nestjs/common';
+
+import { PaymentsController } from './payments.controller';
+import { PaymentsService } from './payments.service';
+
+import { PaymentHistoryController } from './payment-history.controller';
+import { PaymentHistoryService } from './payment-history.service';
+
+import { PaymentReversalController } from './payment-reversal.controller';
+import { PaymentReversalService } from './payment-reversal.service';
+
+@Module({
+  controllers: [PaymentsController, PaymentHistoryController, PaymentReversalController],
+
+  providers: [PaymentsService, PaymentHistoryService, PaymentReversalService],
+})
+export class PaymentsModule {}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\payments.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { todayDateOnly } from '../../common/utils/date.util';
+
+import { getReceivableBalances } from '../../common/utils/receivable-balance.util';
+
+import { CreatePaymentDto } from './dto/create-payment.dto';
+
+import { distributePayment } from './payment-distribution.util';
+
+@Injectable()
+export class PaymentsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async create(dto: CreatePaymentDto, userId: string) {
+    const distribution = distributePayment(dto.allocations, dto.methods);
+
+    const operationCode = dto.idempotencyKey.toLowerCase();
+
+    const observations = dto.observations?.trim() || null;
+
+    const requestSnapshot = {
+      studentId: dto.studentId,
+
+      allocations: distribution.requested.map((item) => ({
+        accountReceivableId: item.accountReceivableId,
+
+        amount: item.amount.toFixed(2),
+      })),
+
+      methods: distribution.payments.map((item) => ({
+        paymentMethodId: item.paymentMethodId,
+
+        amount: item.amount.toFixed(2),
+        reference: item.reference,
+      })),
+
+      observations,
+    };
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const existing = await tx.payment.findUnique({
+            where: {
+              idempotencyKey: operationCode,
+            },
+
+            select: {
+              id: true,
+              operationCode: true,
+            },
+          });
+
+          if (existing) {
+            const audit = await tx.auditLog.findFirst({
+              where: {
+                module: 'PAYMENTS',
+                action: 'CREATE',
+                entity: 'Payment',
+                entityId: existing.id,
+              },
+
+              select: {
+                newData: true,
+              },
+            });
+
+            const previous = audit?.newData;
+
+            const previousRequest =
+              previous && typeof previous === 'object' && !Array.isArray(previous)
+                ? previous.request
+                : null;
+
+            if (
+              !previousRequest ||
+              JSON.stringify(previousRequest) !== JSON.stringify(requestSnapshot)
+            ) {
+              // JSONB no garantiza el orden de las claves.
+              // Se compara nuevamente de forma estructural.
+              const [comparison] = await tx.$queryRaw<{ matches: boolean }[]>`
+                  SELECT EXISTS (
+                    SELECT 1
+                    FROM audit_logs
+                    WHERE module = 'PAYMENTS'
+                      AND action = 'CREATE'
+                      AND entity = 'Payment'
+                      AND entity_id = ${existing.id}
+                      AND new_data -> 'request' =
+                        ${JSON.stringify(requestSnapshot)}::jsonb
+                  ) AS matches
+                `;
+
+              if (!comparison?.matches) {
+                throw new ConflictException('La solicitud ya fue utilizada para otra operación.');
+              }
+            }
+
+            return {
+              ...(await this.readOperation(tx, existing.operationCode)),
+
+              repeated: true,
+            };
+          }
+
+          const student = await tx.student.findUnique({
+            where: {
+              id: dto.studentId,
+            },
+
+            select: {
+              id: true,
+            },
+          });
+
+          if (!student) {
+            throw new NotFoundException('El estudiante no existe.');
+          }
+
+          const balances = await getReceivableBalances(tx, dto.studentId);
+
+          const inconsistent = balances.some(
+            (item) =>
+              item.balance.lt(0) ||
+              item.netPaid.lt(0) ||
+              item.adjustedAmount.lt(0) ||
+              (item.status !== 'ACTIVE' && !item.balance.isZero()),
+          );
+
+          if (inconsistent) {
+            throw new ConflictException(
+              'El estudiante tiene inconsistencias económicas pendientes de revisión.',
+            );
+          }
+
+          const balancesById = new Map(balances.map((item) => [item.id, item]));
+
+          for (const item of distribution.requested) {
+            const receivable = balancesById.get(item.accountReceivableId);
+
+            if (!receivable) {
+              throw new BadRequestException('Una obligación no pertenece al estudiante.');
+            }
+
+            if (receivable.status !== 'ACTIVE' || receivable.balance.lte(0)) {
+              throw new ConflictException(
+                'Una obligación seleccionada ya no tiene saldo disponible.',
+              );
+            }
+
+            if (item.amount.gt(receivable.balance)) {
+              throw new ConflictException('El abono supera el saldo pendiente de una obligación.');
+            }
+          }
+
+          const methodIds = [...new Set(distribution.payments.map((item) => item.paymentMethodId))];
+
+          const methods = await tx.paymentMethod.findMany({
+            where: {
+              id: {
+                in: methodIds,
+              },
+
+              isActive: true,
+            },
+
+            select: {
+              id: true,
+              name: true,
+              requiresReference: true,
+            },
+          });
+
+          const methodsById = new Map(methods.map((item) => [item.id, item]));
+
+          for (const item of distribution.payments) {
+            const method = methodsById.get(item.paymentMethodId);
+
+            if (!method) {
+              throw new BadRequestException('Un método de pago no está disponible.');
+            }
+
+            if (method.requiresReference && !item.reference) {
+              throw new BadRequestException(`Ingresa la referencia de ${method.name}.`);
+            }
+          }
+
+          const paymentDate = todayDateOnly();
+
+          const setting = await tx.setting.findUnique({
+            where: {
+              key: 'receipt_prefix',
+            },
+
+            select: {
+              value: true,
+            },
+          });
+
+          const prefix =
+            typeof setting?.value === 'string' && /^[A-Za-z0-9-]{1,20}$/.test(setting.value)
+              ? setting.value.toUpperCase()
+              : 'REC';
+
+          const [sequence] = await tx.$queryRaw<{ id: number }[]>`
+              SELECT nextval(
+                pg_get_serial_sequence(
+                  'payments',
+                  'id'
+                )
+              )::integer AS id
+            `;
+
+          const firstPaymentId = sequence.id;
+
+          const receiptNumber = `${prefix}-${String(firstPaymentId).padStart(8, '0')}`;
+
+          for (let index = 0; index < distribution.payments.length; index++) {
+            const item = distribution.payments[index];
+
+            const payment = await tx.payment.create({
+              data: {
+                ...(index === 0 ? { id: firstPaymentId } : {}),
+
+                operationCode,
+                receiptNumber,
+
+                studentId: dto.studentId,
+
+                paymentMethodId: item.paymentMethodId,
+
+                type: 'PAYMENT',
+                amount: item.amount,
+                paymentDate,
+
+                reference: item.reference,
+                observations,
+
+                idempotencyKey: index === 0 ? operationCode : null,
+
+                performedBy: userId,
+              },
+
+              select: {
+                id: true,
+              },
+            });
+
+            await tx.paymentAllocation.createMany({
+              data: item.allocations.map((allocation) => ({
+                paymentId: payment.id,
+
+                accountReceivableId: allocation.accountReceivableId,
+
+                amount: allocation.amount,
+              })),
+            });
+          }
+
+          await this.audit.log(
+            {
+              module: 'PAYMENTS',
+              action: 'CREATE',
+              entity: 'Payment',
+              entityId: firstPaymentId,
+
+              newData: {
+                operationCode,
+                receiptNumber,
+
+                total: distribution.total.toFixed(2),
+
+                request: requestSnapshot,
+              },
+
+              description: `Registro de pago ${receiptNumber}`,
+
+              performedBy: userId,
+            },
+            tx,
+          );
+
+          return {
+            ...(await this.readOperation(tx, operationCode)),
+
+            repeated: false,
+          };
+        },
+
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 15000,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2034' || error.code === 'P2002')
+      ) {
+        throw new ConflictException(
+          'La información cambió durante el registro. Verifica la operación y reintenta con el mismo identificador.',
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  async findOperation(operationCode: string) {
+    return this.prisma.$transaction(
+      (tx) => this.readOperation(tx, operationCode.toLowerCase()),
+
+      {
+        isolationLevel: 'RepeatableRead',
+      },
+    );
+  }
+
+  private async readOperation(tx: Prisma.TransactionClient, operationCode: string) {
+    const payments = await tx.payment.findMany({
+      where: {
+        operationCode,
+        type: 'PAYMENT',
+      },
+
+      select: {
+        id: true,
+        operationCode: true,
+        receiptNumber: true,
+        amount: true,
+        paymentDate: true,
+        reference: true,
+        observations: true,
+        createdAt: true,
+
+        student: {
+          select: {
+            id: true,
+            code: true,
+            firstNames: true,
+            lastNames: true,
+            dni: true,
+          },
+        },
+
+        paymentMethod: {
+          select: {
+            id: true,
+            code: true,
+            name: true,
+          },
+        },
+
+        reversal: {
+          select: {
+            id: true,
+            paymentDate: true,
+            reversalReason: true,
+          },
+        },
+
+        allocations: {
+          select: {
+            id: true,
+            accountReceivableId: true,
+            amount: true,
+
+            accountReceivable: {
+              select: {
+                id: true,
+                description: true,
+                concept: true,
+                dueDate: true,
+                enrollmentId: true,
+
+                enrollment: {
+                  select: {
+                    cycle: {
+                      select: {
+                        name: true,
+
+                        academicPeriod: {
+                          select: {
+                            id: true,
+                            code: true,
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+
+                examParticipant: {
+                  select: {
+                    exam: {
+                      select: {
+                        academicPeriod: {
+                          select: {
+                            id: true,
+                            code: true,
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+
+          orderBy: {
+            id: 'asc',
+          },
+        },
+      },
+
+      orderBy: {
+        id: 'asc',
+      },
+    });
+
+    if (!payments.length) {
+      throw new NotFoundException('La operación de pago no existe.');
+    }
+
+    const first = payments[0];
+
+    const total = payments.reduce(
+      (sum, item) => sum.plus(item.amount),
+
+      new Prisma.Decimal(0),
+    );
+
+    const reversedTotal = payments
+      .filter((item) => item.reversal !== null)
+      .reduce(
+        (sum, item) => sum.plus(item.amount),
+
+        new Prisma.Decimal(0),
+      );
+
+    const allocations = new Map<
+      number,
+      {
+        accountReceivableId: number;
+        description: string;
+        concept: string;
+        enrollmentId: number | null;
+        academicPeriod: {
+          id: number;
+          code: string;
+        } | null;
+        cycle: string | null;
+        amount: Prisma.Decimal;
+      }
+    >();
+
+    for (const payment of payments) {
+      for (const item of payment.allocations) {
+        const previous = allocations.get(item.accountReceivableId);
+
+        if (previous) {
+          previous.amount = previous.amount.plus(item.amount);
+
+          continue;
+        }
+
+        const receivable = item.accountReceivable;
+
+        allocations.set(item.accountReceivableId, {
+          accountReceivableId: item.accountReceivableId,
+
+          description: receivable.description,
+
+          concept: receivable.concept,
+
+          enrollmentId: receivable.enrollmentId,
+
+          academicPeriod:
+            receivable.enrollment?.cycle.academicPeriod ??
+            receivable.examParticipant?.exam.academicPeriod ??
+            null,
+
+          cycle: receivable.enrollment?.cycle.name ?? null,
+
+          amount: item.amount,
+        });
+      }
+    }
+
+    return {
+      operationCode: first.operationCode,
+      receiptNumber: first.receiptNumber,
+      paymentDate: first.paymentDate,
+      createdAt: first.createdAt,
+
+      student: first.student,
+
+      observations: first.observations,
+
+      total: total.toFixed(2),
+
+      reversedTotal: reversedTotal.toFixed(2),
+
+      netTotal: total.minus(reversedTotal).toFixed(2),
+
+      status: reversedTotal.isZero()
+        ? 'REGISTERED'
+        : reversedTotal.equals(total)
+          ? 'REVERSED'
+          : 'PARTIALLY_REVERSED',
+
+      methods: payments.map((item) => ({
+        paymentId: item.id,
+        method: item.paymentMethod,
+
+        amount: item.amount.toFixed(2),
+
+        reference: item.reference,
+
+        reversal: item.reversal,
+
+        allocations: item.allocations.map((allocation) => ({
+          accountReceivableId: allocation.accountReceivableId,
+
+          amount: allocation.amount.toFixed(2),
+        })),
+      })),
+
+      allocations: Array.from(allocations.values()).map((item) => ({
+        ...item,
+        amount: item.amount.toFixed(2),
+      })),
+    };
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\dto\create-payment.dto.ts ==========
+
+import { Type } from 'class-transformer';
+
+import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  ArrayUnique,
+  IsArray,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  MaxLength,
+  Min,
+  ValidateNested,
+} from 'class-validator';
+
+export class PaymentAllocationDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  accountReceivableId!: number;
+
+  @IsString()
+  @Matches(/^\d{1,10}(\.\d{1,2})?$/)
+  amount!: string;
+}
+
+export class PaymentMethodInputDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  paymentMethodId!: number;
+
+  @IsString()
+  @Matches(/^\d{1,10}(\.\d{1,2})?$/)
+  amount!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  reference?: string;
+}
+
+export class CreatePaymentDto {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  studentId!: number;
+
+  @IsUUID('4')
+  idempotencyKey!: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @ArrayUnique((item: PaymentAllocationDto) => item.accountReceivableId)
+  @ValidateNested({ each: true })
+  @Type(() => PaymentAllocationDto)
+  allocations!: PaymentAllocationDto[];
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => PaymentMethodInputDto)
+  methods!: PaymentMethodInputDto[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  observations?: string;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\dto\query-payments.dto.ts ==========
+
+import { Type } from 'class-transformer';
+
+import { IsEnum, IsInt, IsOptional, IsString, Matches, Min } from 'class-validator';
+
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+
+export enum PaymentHistoryStatus {
+  ALL = 'ALL',
+  REGISTERED = 'REGISTERED',
+  REVERSED = 'REVERSED',
+  PARTIALLY_REVERSED = 'PARTIALLY_REVERSED',
+}
+
+export class QueryPaymentsDto extends PaginationDto {
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateFrom?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateTo?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  paymentMethodId?: number;
+
+  @IsOptional()
+  @IsEnum(PaymentHistoryStatus)
+  status: PaymentHistoryStatus = PaymentHistoryStatus.ALL;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\payments\dto\reverse-payment.dto.ts ==========
+
+import { Transform } from 'class-transformer';
+
+import { IsString, MinLength, MaxLength } from 'class-validator';
+
+export class ReversePaymentDto {
+  @Transform(({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MinLength(3)
+  @MaxLength(1000)
+  reason!: string;
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\cash\cash.controller.ts ==========
+
+import { Controller, Get, Query } from '@nestjs/common';
+
+import { CashService } from './cash.service';
+
+import { QueryCashMovementsDto, QueryCashSummaryDto } from './dto/query-cash.dto';
+
+@Controller('cash')
+export class CashController {
+  constructor(private readonly cashService: CashService) {}
+
+  @Get('summary')
+  getSummary(@Query() dto: QueryCashSummaryDto) {
+    return this.cashService.getSummary(dto);
+  }
+
+  @Get('movements')
+  getMovements(@Query() dto: QueryCashMovementsDto) {
+    return this.cashService.getMovements(dto);
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\cash\cash.module.ts ==========
+
+import { Module } from '@nestjs/common';
+
+import { CashController } from './cash.controller';
+import { CashService } from './cash.service';
+
+@Module({
+  controllers: [CashController],
+  providers: [CashService],
+})
+export class CashModule {}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\cash\cash.service.spec.ts ==========
+
+import { BadRequestException } from '@nestjs/common';
+
+import type { PrismaService } from '../../database/prisma.service';
+
+import { CashService } from './cash.service';
+
+import { CashMovementType } from './dto/query-cash.dto';
+
+describe('CashService', () => {
+  let service: CashService;
+
+  const queryRaw = jest.fn();
+
+  beforeEach(() => {
+    queryRaw.mockReset();
+
+    const prisma = {
+      $queryRaw: queryRaw,
+    } as unknown as PrismaService;
+
+    service = new CashService(prisma);
+  });
+
+  it('calcula ingresos y extornos por método', async () => {
+    queryRaw.mockResolvedValue([
+      {
+        paymentMethodId: 1,
+        code: 'CASH',
+        name: 'Efectivo',
+        income: '50.00',
+        reversals: '0.00',
+        netAmount: '50.00',
+        paymentCount: 1,
+        reversalCount: 0,
+        movementCount: 1,
+      },
+      {
+        paymentMethodId: 2,
+        code: 'YAPE',
+        name: 'Yape',
+        income: '252.00',
+        reversals: '100.00',
+        netAmount: '152.00',
+        paymentCount: 3,
+        reversalCount: 1,
+        movementCount: 4,
+      },
+    ]);
+
+    const result = await service.getSummary({
+      dateFrom: '2026-12-10',
+      dateTo: '2026-12-10',
+    });
+
+    expect(result.totals).toEqual({
+      income: '302.00',
+      reversals: '100.00',
+      netAmount: '202.00',
+      paymentCount: 4,
+      reversalCount: 1,
+      movementCount: 5,
+    });
+
+    expect(result.methods).toHaveLength(2);
+
+    expect(queryRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('devuelve importes en cero cuando no hay movimientos', async () => {
+    queryRaw.mockResolvedValue([]);
+
+    const result = await service.getSummary({
+      dateFrom: '2026-12-01',
+      dateTo: '2026-12-01',
+    });
+
+    expect(result.methods).toEqual([]);
+
+    expect(result.totals).toEqual({
+      income: '0.00',
+      reversals: '0.00',
+      netAmount: '0.00',
+      paymentCount: 0,
+      reversalCount: 0,
+      movementCount: 0,
+    });
+  });
+
+  it('mantiene precisión monetaria en los totales', async () => {
+    queryRaw.mockResolvedValue([
+      {
+        paymentMethodId: 1,
+        code: 'CASH',
+        name: 'Efectivo',
+        income: '0.10',
+        reversals: '0.00',
+        netAmount: '0.10',
+        paymentCount: 1,
+        reversalCount: 0,
+        movementCount: 1,
+      },
+      {
+        paymentMethodId: 2,
+        code: 'YAPE',
+        name: 'Yape',
+        income: '0.20',
+        reversals: '0.00',
+        netAmount: '0.20',
+        paymentCount: 1,
+        reversalCount: 0,
+        movementCount: 1,
+      },
+    ]);
+
+    const result = await service.getSummary({});
+
+    expect(result.totals.income).toBe('0.30');
+
+    expect(result.totals.netAmount).toBe('0.30');
+  });
+
+  it('permite un ingreso neto negativo por extornos', async () => {
+    queryRaw.mockResolvedValue([
+      {
+        paymentMethodId: 2,
+        code: 'YAPE',
+        name: 'Yape',
+        income: '0.00',
+        reversals: '100.00',
+        netAmount: '-100.00',
+        paymentCount: 0,
+        reversalCount: 1,
+        movementCount: 1,
+      },
+    ]);
+
+    const result = await service.getSummary({
+      dateFrom: '2026-12-10',
+      dateTo: '2026-12-10',
+    });
+
+    expect(result.totals.netAmount).toBe('-100.00');
+  });
+
+  it('consulta un solo día cuando no recibe fechas', async () => {
+    queryRaw.mockResolvedValue([]);
+
+    const result = await service.getSummary({});
+
+    expect(result.dateFrom).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    expect(result.dateFrom).toBe(result.dateTo);
+  });
+
+  it('utiliza la misma fecha cuando solo recibe dateFrom', async () => {
+    queryRaw.mockResolvedValue([]);
+
+    const result = await service.getSummary({
+      dateFrom: '2026-12-09',
+    });
+
+    expect(result.dateFrom).toBe('2026-12-09');
+    expect(result.dateTo).toBe('2026-12-09');
+  });
+
+  it('rechaza un rango invertido', async () => {
+    await expect(
+      service.getSummary({
+        dateFrom: '2026-12-10',
+        dateTo: '2026-12-09',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('rechaza fechas inexistentes', async () => {
+    await expect(
+      service.getSummary({
+        dateFrom: '2026-02-30',
+        dateTo: '2026-02-30',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('rechaza rangos mayores de 366 días', async () => {
+    await expect(
+      service.getSummary({
+        dateFrom: '2025-01-01',
+        dateTo: '2026-12-31',
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('devuelve la metadata de paginación', async () => {
+    queryRaw.mockResolvedValue([
+      {
+        total: 45,
+        data: [
+          {
+            id: 21,
+            receiptNumber: 'REC-00000021',
+          },
+        ],
+      },
+    ]);
+
+    const result = await service.getMovements({
+      page: 2,
+      limit: 20,
+      dateFrom: '2026-12-10',
+      dateTo: '2026-12-10',
+      type: CashMovementType.ALL,
+    });
+
+    expect(result.meta).toEqual({
+      page: 2,
+      limit: 20,
+      total: 45,
+      totalPages: 3,
+      hasNextPage: true,
+      hasPreviousPage: true,
+    });
+
+    expect(result.data).toHaveLength(1);
+  });
+
+  it('devuelve un listado vacío sin movimientos', async () => {
+    queryRaw.mockResolvedValue([
+      {
+        total: 0,
+        data: [],
+      },
+    ]);
+
+    const result = await service.getMovements({
+      page: 1,
+      limit: 20,
+      type: CashMovementType.ALL,
+    });
+
+    expect(result.data).toEqual([]);
+
+    expect(result.meta).toEqual({
+      page: 1,
+      limit: 20,
+      total: 0,
+      totalPages: 0,
+      hasNextPage: false,
+      hasPreviousPage: false,
+    });
+  });
+
+  it('rechaza rangos inválidos antes de consultar movimientos', async () => {
+    await expect(
+      service.getMovements({
+        page: 1,
+        limit: 20,
+        dateFrom: '2026-12-10',
+        dateTo: '2026-12-09',
+        type: CashMovementType.ALL,
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
+});
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\cash\cash.service.ts ==========
+
+import { BadRequestException, Injectable } from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+
+import { parseDateOnly, formatDateOnly, todayDateOnly } from '../../common/utils/date.util';
+
+import { CashMovementType, QueryCashMovementsDto, QueryCashSummaryDto } from './dto/query-cash.dto';
+
+type CashSummaryRow = {
+  paymentMethodId: number;
+  code: string;
+  name: string;
+  income: string;
+  reversals: string;
+  netAmount: string;
+  paymentCount: number;
+  reversalCount: number;
+  movementCount: number;
+};
+
+type CashMovementRow = {
+  id: number;
+  operationCode: string;
+  originalOperationCode: string;
+  receiptNumber: string;
+  originalReceiptNumber: string | null;
+
+  studentId: number;
+  studentCode: string;
+  firstNames: string;
+  lastNames: string;
+  dni: string | null;
+
+  paymentMethodId: number;
+  paymentMethodName: string;
+
+  type: 'PAYMENT' | 'REVERSAL';
+
+  amount: string;
+  signedAmount: string;
+
+  paymentDate: string;
+  createdAt: string;
+
+  reference: string | null;
+  reversalReason: string | null;
+};
+
+type CashMovementsResult = {
+  total: number;
+  data: CashMovementRow[];
+};
+
+@Injectable()
+export class CashService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async getSummary(dto: QueryCashSummaryDto) {
+    const { dateFrom, dateTo } = this.getDateRange(dto);
+
+    const rows = await this.prisma.$queryRaw<CashSummaryRow[]>`
+        SELECT
+          pm.id AS "paymentMethodId",
+          pm.code,
+          pm.name,
+
+          ROUND(
+            COALESCE(
+              SUM(p.amount)
+              FILTER (
+                WHERE p.type = 'PAYMENT'
+              ),
+              0
+            ),
+            2
+          )::text AS income,
+
+          ROUND(
+            COALESCE(
+              SUM(p.amount)
+              FILTER (
+                WHERE p.type = 'REVERSAL'
+              ),
+              0
+            ),
+            2
+          )::text AS reversals,
+
+          ROUND(
+            COALESCE(
+              SUM(
+                CASE
+                  WHEN p.type = 'PAYMENT'
+                    THEN p.amount
+                  ELSE -p.amount
+                END
+              ),
+              0
+            ),
+            2
+          )::text AS "netAmount",
+
+          COUNT(*)
+          FILTER (
+            WHERE p.type = 'PAYMENT'
+          )::integer AS "paymentCount",
+
+          COUNT(*)
+          FILTER (
+            WHERE p.type = 'REVERSAL'
+          )::integer AS "reversalCount",
+
+          COUNT(*)::integer AS "movementCount"
+
+        FROM payments p
+
+        INNER JOIN payment_methods pm
+          ON pm.id = p.payment_method_id
+
+        WHERE p.payment_date
+          BETWEEN ${dateFrom}::date
+          AND ${dateTo}::date
+
+        GROUP BY
+          pm.id,
+          pm.code,
+          pm.name
+
+        ORDER BY pm.name ASC
+      `;
+
+    const totals = rows.reduce(
+      (result, row) => ({
+        income: result.income.plus(row.income),
+
+        reversals: result.reversals.plus(row.reversals),
+
+        netAmount: result.netAmount.plus(row.netAmount),
+
+        paymentCount: result.paymentCount + row.paymentCount,
+
+        reversalCount: result.reversalCount + row.reversalCount,
+
+        movementCount: result.movementCount + row.movementCount,
+      }),
+
+      {
+        income: new Prisma.Decimal(0),
+        reversals: new Prisma.Decimal(0),
+        netAmount: new Prisma.Decimal(0),
+        paymentCount: 0,
+        reversalCount: 0,
+        movementCount: 0,
+      },
+    );
+
+    return {
+      dateFrom,
+      dateTo,
+
+      totals: {
+        income: totals.income.toFixed(2),
+
+        reversals: totals.reversals.toFixed(2),
+
+        netAmount: totals.netAmount.toFixed(2),
+
+        paymentCount: totals.paymentCount,
+
+        reversalCount: totals.reversalCount,
+
+        movementCount: totals.movementCount,
+      },
+
+      methods: rows,
+    };
+  }
+
+  async getMovements(dto: QueryCashMovementsDto) {
+    const { dateFrom, dateTo } = this.getDateRange(dto);
+
+    const page = dto.page ?? 1;
+    const limit = dto.limit ?? 20;
+    const offset = (page - 1) * limit;
+
+    const conditions: Prisma.Sql[] = [
+      Prisma.sql`
+        p.payment_date
+          BETWEEN ${dateFrom}::date
+          AND ${dateTo}::date
+      `,
+    ];
+
+    if (dto.paymentMethodId) {
+      conditions.push(
+        Prisma.sql`
+          p.payment_method_id =
+            ${dto.paymentMethodId}
+        `,
+      );
+    }
+
+    if (dto.type && dto.type !== CashMovementType.ALL) {
+      conditions.push(
+        Prisma.sql`
+          p.type::text = ${dto.type}
+        `,
+      );
+    }
+
+    if (dto.search?.trim()) {
+      const terms = dto.search.trim().toLowerCase().split(/\s+/);
+
+      for (const term of terms) {
+        conditions.push(
+          Prisma.sql`
+            STRPOS(
+              LOWER(
+                CONCAT_WS(
+                  ' ',
+                  s.code,
+                  s.dni,
+                  s.first_names,
+                  s.last_names,
+                  p.receipt_number,
+                  original.receipt_number,
+                  p.reference
+                )
+              ),
+              ${term}
+            ) > 0
+          `,
+        );
+      }
+    }
+
+    const [result] = await this.prisma.$queryRaw<CashMovementsResult[]>`
+        WITH filtered_movements AS (
+          SELECT
+            p.id,
+
+            p.operation_code,
+
+            COALESCE(
+              original.operation_code,
+              p.operation_code
+            ) AS original_operation_code,
+
+            p.receipt_number,
+
+            original.receipt_number
+              AS original_receipt_number,
+
+            s.id AS student_id,
+            s.code AS student_code,
+            s.first_names,
+            s.last_names,
+            s.dni,
+
+            pm.id AS payment_method_id,
+            pm.name AS payment_method_name,
+
+            p.type,
+            p.amount,
+
+            CASE
+              WHEN p.type = 'PAYMENT'
+                THEN p.amount
+              ELSE -p.amount
+            END AS signed_amount,
+
+            p.payment_date,
+            p.created_at,
+
+            p.reference,
+            p.reversal_reason
+
+          FROM payments p
+
+          INNER JOIN students s
+            ON s.id = p.student_id
+
+          INNER JOIN payment_methods pm
+            ON pm.id = p.payment_method_id
+
+          LEFT JOIN payments original
+            ON original.id = p.original_payment_id
+
+          WHERE ${Prisma.join(conditions, ' AND ')}
+        ),
+
+        paginated_movements AS (
+          SELECT *
+          FROM filtered_movements
+
+          ORDER BY
+            payment_date DESC,
+            created_at DESC,
+            id DESC
+
+          LIMIT ${limit}
+          OFFSET ${offset}
+        )
+
+        SELECT
+          (
+            SELECT COUNT(*)::integer
+            FROM filtered_movements
+          ) AS total,
+
+          COALESCE(
+            (
+              SELECT JSONB_AGG(
+                JSONB_BUILD_OBJECT(
+                  'id',
+                    id,
+
+                  'operationCode',
+                    operation_code,
+
+                  'originalOperationCode',
+                    original_operation_code,
+
+                  'receiptNumber',
+                    receipt_number,
+
+                  'originalReceiptNumber',
+                    original_receipt_number,
+
+                  'studentId',
+                    student_id,
+
+                  'studentCode',
+                    student_code,
+
+                  'firstNames',
+                    first_names,
+
+                  'lastNames',
+                    last_names,
+
+                  'dni',
+                    dni,
+
+                  'paymentMethodId',
+                    payment_method_id,
+
+                  'paymentMethodName',
+                    payment_method_name,
+
+                  'type',
+                    type,
+
+                  'amount',
+                    ROUND(amount, 2)::text,
+
+                  'signedAmount',
+                    ROUND(signed_amount, 2)::text,
+
+                  'paymentDate',
+                    payment_date,
+
+                  'createdAt',
+                    created_at,
+
+                  'reference',
+                    reference,
+
+                  'reversalReason',
+                    reversal_reason
+                )
+
+                ORDER BY
+                  payment_date DESC,
+                  created_at DESC,
+                  id DESC
+              )
+
+              FROM paginated_movements
+            ),
+
+            '[]'::jsonb
+          ) AS data
+      `;
+
+    const total = result?.total ?? 0;
+
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      dateFrom,
+      dateTo,
+
+      data: result?.data ?? [],
+
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages,
+
+        hasNextPage: page < totalPages,
+
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+
+  private getDateRange(dto: QueryCashSummaryDto) {
+    const today = formatDateOnly(todayDateOnly());
+
+    const dateFrom = dto.dateFrom ?? dto.dateTo ?? today;
+
+    const dateTo = dto.dateTo ?? dto.dateFrom ?? today;
+
+    const from = parseDateOnly(dateFrom);
+    const to = parseDateOnly(dateTo);
+
+    if (from.getTime() > to.getTime()) {
+      throw new BadRequestException('La fecha inicial no puede superar la fecha final.');
+    }
+
+    const totalDays = Math.round((to.getTime() - from.getTime()) / 86400000) + 1;
+
+    if (totalDays > 366) {
+      throw new BadRequestException('El rango de consulta no puede superar los 366 días.');
+    }
+
+    return {
+      dateFrom,
+      dateTo,
+    };
+  }
+}
+
+========== C:\Users\HP\Desktop\ADIX-V2\adix-v2-backend\src\modules\cash\dto\query-cash.dto.ts ==========
+
+import { Type } from 'class-transformer';
+
+import { IsEnum, IsInt, IsOptional, IsString, Matches, Min } from 'class-validator';
+
+import { PaginationDto } from '../../../common/dto/pagination.dto';
+
+export enum CashMovementType {
+  ALL = 'ALL',
+  PAYMENT = 'PAYMENT',
+  REVERSAL = 'REVERSAL',
+}
+
+export class QueryCashSummaryDto {
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateFrom?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateTo?: string;
+}
+
+export class QueryCashMovementsDto extends PaginationDto {
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateFrom?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  dateTo?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  paymentMethodId?: number;
+
+  @IsOptional()
+  @IsEnum(CashMovementType)
+  type: CashMovementType = CashMovementType.ALL;
+}

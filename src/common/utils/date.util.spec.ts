@@ -20,9 +20,7 @@ describe('Date utilities', () => {
   });
 
   it('should return the date in Peru', () => {
-    const date = new Date(
-      '2026-12-09T03:30:00.000Z',
-    );
+    const date = new Date('2026-12-09T03:30:00.000Z');
 
     expect(getLocalDate(date)).toBe('2026-12-08');
   });
@@ -30,9 +28,7 @@ describe('Date utilities', () => {
   it('should add calendar days', () => {
     const date = parseDateOnly('2026-12-08');
 
-    expect(
-      formatDateOnly(addDays(date, 5)),
-    ).toBe('2026-12-13');
+    expect(formatDateOnly(addDays(date, 5))).toBe('2026-12-13');
   });
 
   it('should calculate the difference in days', () => {

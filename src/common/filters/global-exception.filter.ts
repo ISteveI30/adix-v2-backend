@@ -1,4 +1,3 @@
-
 import {
   ArgumentsHost,
   Catch,
@@ -20,9 +19,7 @@ interface ErrorDetail {
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
-  private readonly logger = new Logger(
-    GlobalExceptionFilter.name,
-  );
+  private readonly logger = new Logger(GlobalExceptionFilter.name);
 
   catch(exception: unknown, host: ArgumentsHost): void {
     const context = host.switchToHttp();
@@ -32,14 +29,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const error = this.resolveException(exception);
 
     if (error.statusCode >= 500) {
-      const errorType =
-        exception instanceof Error
-          ? exception.name
-          : 'UnknownError';
+      const errorType = exception instanceof Error ? exception.name : 'UnknownError';
 
-      this.logger.error(
-        `${request.method} ${request.path} - ${error.code} - ${errorType}`,
-      );
+      this.logger.error(`${request.method} ${request.path} - ${error.code} - ${errorType}`);
     }
 
     response.status(error.statusCode).json({
@@ -52,22 +44,16 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     });
   }
 
-  private resolveException(
-    exception: unknown,
-  ): ErrorDetail {
+  private resolveException(exception: unknown): ErrorDetail {
     if (exception instanceof HttpException) {
       return this.handleHttpException(exception);
     }
 
-    if (
-      exception instanceof Prisma.PrismaClientKnownRequestError
-    ) {
+    if (exception instanceof Prisma.PrismaClientKnownRequestError) {
       return this.handlePrismaException(exception);
     }
 
-    if (
-      exception instanceof Prisma.PrismaClientInitializationError
-    ) {
+    if (exception instanceof Prisma.PrismaClientInitializationError) {
       return {
         statusCode: HttpStatus.SERVICE_UNAVAILABLE,
         code: 'DATABASE_UNAVAILABLE',
@@ -82,9 +68,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     };
   }
 
-  private handleHttpException(
-    exception: HttpException,
-  ): ErrorDetail {
+  private handleHttpException(exception: HttpException): ErrorDetail {
     const statusCode = exception.getStatus();
     const response = exception.getResponse();
 
@@ -105,20 +89,13 @@ export class GlobalExceptionFilter implements ExceptionFilter {
 
     if (typeof response === 'string') {
       message = response;
-    } else if (
-      typeof response === 'object' &&
-      response !== null &&
-      'message' in response
-    ) {
+    } else if (typeof response === 'object' && response !== null && 'message' in response) {
       const value = response.message;
 
       if (typeof value === 'string') {
         message = value;
       } else if (Array.isArray(value)) {
-        message = value.filter(
-          (item): item is string =>
-            typeof item === 'string',
-        );
+        message = value.filter((item): item is string => typeof item === 'string');
       }
     }
 
@@ -133,9 +110,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     };
   }
 
-  private handlePrismaException(
-    exception: Prisma.PrismaClientKnownRequestError,
-  ): ErrorDetail {
+  private handlePrismaException(exception: Prisma.PrismaClientKnownRequestError): ErrorDetail {
     switch (exception.code) {
       case 'P2002':
         return {
@@ -149,16 +124,14 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         return {
           statusCode: HttpStatus.CONFLICT,
           code: 'RELATION_CONFLICT',
-          message:
-            'La operación presenta un conflicto con registros relacionados.',
+          message: 'La operación presenta un conflicto con registros relacionados.',
         };
 
       case 'P2004':
         return {
           statusCode: HttpStatus.CONFLICT,
           code: 'CONSTRAINT_VIOLATION',
-          message:
-            'La operación incumple una restricción de integridad.',
+          message: 'La operación incumple una restricción de integridad.',
         };
 
       case 'P2025':
@@ -172,16 +145,14 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         return {
           statusCode: HttpStatus.BAD_REQUEST,
           code: 'INVALID_DATA_LENGTH',
-          message:
-            'Uno de los valores supera la longitud permitida.',
+          message: 'Uno de los valores supera la longitud permitida.',
         };
 
       case 'P2034':
         return {
           statusCode: HttpStatus.CONFLICT,
           code: 'TRANSACTION_CONFLICT',
-          message:
-            'Existe un conflicto de operaciones. Inténtalo nuevamente.',
+          message: 'Existe un conflicto de operaciones. Inténtalo nuevamente.',
         };
 
       case 'P1001':
@@ -192,16 +163,14 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         return {
           statusCode: HttpStatus.SERVICE_UNAVAILABLE,
           code: 'DATABASE_UNAVAILABLE',
-          message:
-            'Base de datos temporalmente no disponible.',
+          message: 'Base de datos temporalmente no disponible.',
         };
 
       default:
         return {
           statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
           code: 'DATABASE_ERROR',
-          message:
-            'Ocurrió un error al procesar la operación.',
+          message: 'Ocurrió un error al procesar la operación.',
         };
     }
   }

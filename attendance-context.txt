@@ -1,0 +1,3150 @@
+﻿
+========== attendance.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { parseDateOnly, formatDateOnly, todayDateOnly } from '../../common/utils/date.util';
+
+import { RegisterAttendanceDto } from './dto/register-attendance.dto';
+
+import { AttendanceFilter, QueryAttendanceDto } from './dto/query-attendance.dto';
+
+import {
+  evaluateAttendanceWindow,
+  formatAttendanceTime,
+  getAttendanceDate,
+  getIsoWeekday,
+  resolveAttendanceSchedule,
+  validateAttendanceSchedule,
+} from './attendance-time.util';
+
+const attendanceSelect = {
+  id: true,
+  studentId: true,
+  enrollmentId: true,
+  actualShiftId: true,
+  attendanceDate: true,
+  entryAt: true,
+  status: true,
+  registrationMethod: true,
+  scheduledEarlyEntryTime: true,
+  scheduledEntryTime: true,
+  scheduledExitTime: true,
+  appliedToleranceMinutes: true,
+  isRecovery: true,
+  isJustified: true,
+  justification: true,
+  justifiedAt: true,
+  justifiedBy: true,
+  observations: true,
+
+  student: {
+    select: {
+      id: true,
+      code: true,
+      firstNames: true,
+      lastNames: true,
+    },
+  },
+
+  enrollment: {
+    select: {
+      id: true,
+
+      cycle: {
+        select: {
+          id: true,
+          name: true,
+
+          academicPeriod: {
+            select: {
+              id: true,
+              code: true,
+            },
+          },
+        },
+      },
+
+      cycleGroup: {
+        select: {
+          id: true,
+          name: true,
+        },
+      },
+    },
+  },
+
+  actualShift: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+
+  recovery: {
+    select: {
+      id: true,
+      status: true,
+      recoveryDate: true,
+      attendanceStatus: true,
+      entryAt: true,
+      observations: true,
+
+      cycle: {
+        select: {
+          id: true,
+          name: true,
+        },
+      },
+
+      cycleGroup: {
+        select: {
+          id: true,
+          name: true,
+        },
+      },
+
+      shift: {
+        select: {
+          id: true,
+          name: true,
+        },
+      },
+    },
+  },
+} satisfies Prisma.AttendanceSelect;
+
+type AttendanceRecord = Prisma.AttendanceGetPayload<{
+  select: typeof attendanceSelect;
+}>;
+
+@Injectable()
+export class AttendanceService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async register(dto: RegisterAttendanceDto, userId: string) {
+    const studentCode = dto.studentCode.trim().toUpperCase();
+
+    if (!studentCode) {
+      throw new BadRequestException('Ingresa el cÃ³digo del estudiante.');
+    }
+
+    const entryAt = new Date();
+    const attendanceDate = getAttendanceDate(entryAt);
+    const dayOfWeek = getIsoWeekday(attendanceDate);
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const student = await tx.student.findUnique({
+            where: {
+              code: studentCode,
+            },
+
+            select: {
+              id: true,
+              isActive: true,
+            },
+          });
+
+          if (!student) {
+            throw new NotFoundException('Estudiante no encontrado.');
+          }
+
+          if (!student.isActive) {
+            throw new ConflictException('El estudiante estÃ¡ inactivo.');
+          }
+
+          const existing = await tx.attendance.findUnique({
+            where: {
+              studentId_attendanceDate: {
+                studentId: student.id,
+                attendanceDate,
+              },
+            },
+
+            select: attendanceSelect,
+          });
+
+          if (existing && existing.status !== 'ABSENT') {
+            return {
+              repeated: true,
+              convertedFromAbsence: false,
+              message: 'El estudiante ya registrÃ³ su asistencia.',
+              attendance: this.serialize(existing),
+            };
+          }
+
+          if (existing?.recovery?.status === 'COMPLETED') {
+            throw new ConflictException('Esta falta ya fue recuperada.');
+          }
+
+          const enrollments = await tx.enrollment.findMany({
+            where: {
+              studentId: student.id,
+              status: 'ACTIVE',
+
+              startDate: {
+                lte: attendanceDate,
+              },
+
+              endDate: {
+                gte: attendanceDate,
+              },
+            },
+
+            take: 2,
+
+            select: {
+              id: true,
+              cycleGroupId: true,
+              shiftId: true,
+              modality: true,
+
+              cycle: {
+                select: {
+                  id: true,
+                  academicPeriodId: true,
+                  status: true,
+                  startDate: true,
+                  endDate: true,
+                  attendanceDays: true,
+
+                  academicPeriod: {
+                    select: {
+                      status: true,
+                      startDate: true,
+                      endDate: true,
+                    },
+                  },
+                },
+              },
+
+              shift: {
+                select: {
+                  id: true,
+                  isActive: true,
+                  earlyEntryTime: true,
+                  startTime: true,
+                  endTime: true,
+                  toleranceMinutes: true,
+                },
+              },
+
+              cycleGroup: {
+                select: {
+                  id: true,
+                  shiftId: true,
+                  earlyEntryTime: true,
+                  entryTime: true,
+                  exitTime: true,
+                  toleranceMinutes: true,
+                  isActive: true,
+                  modality: true,
+
+                  shift: {
+                    select: {
+                      id: true,
+                      isActive: true,
+                      earlyEntryTime: true,
+                      startTime: true,
+                      endTime: true,
+                      toleranceMinutes: true,
+                    },
+                  },
+
+                  schedules: {
+                    where: {
+                      dayOfWeek,
+                    },
+
+                    select: {
+                      earlyEntryTime: true,
+                      entryTime: true,
+                      exitTime: true,
+                      toleranceMinutes: true,
+                    },
+                  },
+                },
+              },
+            },
+          });
+
+          if (enrollments.length === 0) {
+            throw new ConflictException('El estudiante no tiene una matrÃ­cula vigente.');
+          }
+
+          if (enrollments.length > 1) {
+            throw new ConflictException(
+              'El estudiante tiene mÃ¡s de una matrÃ­cula vigente. Revisa sus matrÃ­culas.',
+            );
+          }
+
+          const enrollment = enrollments[0];
+          const cycle = enrollment.cycle;
+          const period = cycle.academicPeriod;
+          const group = enrollment.cycleGroup;
+
+          if (
+            cycle.status !== 'ACTIVE' ||
+            cycle.startDate > attendanceDate ||
+            cycle.endDate < attendanceDate
+          ) {
+            throw new ConflictException('El ciclo acadÃ©mico no estÃ¡ vigente.');
+          }
+
+          if (
+            period.status !== 'ACTIVE' ||
+            period.startDate > attendanceDate ||
+            period.endDate < attendanceDate
+          ) {
+            throw new ConflictException('El periodo acadÃ©mico no estÃ¡ vigente.');
+          }
+
+          if (group && !group.isActive) {
+            throw new ConflictException('El grupo de matrÃ­cula estÃ¡ inactivo.');
+          }
+
+          const modality = enrollment.modality ?? group?.modality;
+
+          if (modality === 'VIRTUAL') {
+            throw new ConflictException(
+              'Utiliza el pase de lista para registrar asistencia virtual.',
+            );
+          }
+
+          if (existing && existing.enrollmentId !== enrollment.id) {
+            throw new ConflictException(
+              'La falta pertenece a otra matrÃ­cula. Requiere revisiÃ³n manual.',
+            );
+          }
+
+          const calendarEvents = await tx.academicCalendar.findMany({
+            where: {
+              academicPeriodId: cycle.academicPeriodId,
+              eventDate: attendanceDate,
+              isActive: true,
+
+              OR: [{ cycleId: null }, { cycleId: cycle.id }],
+            },
+
+            select: {
+              cycleId: true,
+              title: true,
+              requiresAttendance: true,
+            },
+          });
+
+          const cycleEvents = calendarEvents.filter((event) => event.cycleId === cycle.id);
+
+          const applicableEvents = cycleEvents.length > 0 ? cycleEvents : calendarEvents;
+
+          const blockedEvent = applicableEvents.find((event) => !event.requiresAttendance);
+
+          if (blockedEvent) {
+            throw new ConflictException(
+              `No corresponde registrar asistencia: ${blockedEvent.title}.`,
+            );
+          }
+
+          const specialClass = applicableEvents.some((event) => event.requiresAttendance);
+
+          if (!cycle.attendanceDays.includes(dayOfWeek) && !specialClass) {
+            throw new ConflictException('Hoy no corresponde asistir a clases.');
+          }
+
+          const shift = enrollment.shift ?? group?.shift ?? null;
+
+          if (!shift || !shift.isActive) {
+            throw new ConflictException('El turno de matrÃ­cula no estÃ¡ disponible.');
+          }
+
+          if (group?.shiftId && group.shiftId !== shift.id) {
+            throw new ConflictException('El turno de matrÃ­cula no coincide con el grupo asignado.');
+          }
+
+          const specificSchedule = group?.schedules[0] ?? null;
+
+          const currentSchedule = resolveAttendanceSchedule(specificSchedule, group, shift);
+
+          if (
+            existing &&
+            (!existing.scheduledEarlyEntryTime ||
+              !existing.scheduledEntryTime ||
+              !existing.scheduledExitTime ||
+              existing.appliedToleranceMinutes === null ||
+              existing.actualShiftId === null)
+          ) {
+            throw new ConflictException(
+              'La falta no tiene un horario histÃ³rico completo. Requiere revisiÃ³n manual.',
+            );
+          }
+
+          const schedule = validateAttendanceSchedule(
+            existing
+              ? {
+                  earlyEntryTime: existing.scheduledEarlyEntryTime,
+
+                  entryTime: existing.scheduledEntryTime,
+
+                  exitTime: existing.scheduledExitTime,
+
+                  toleranceMinutes: existing.appliedToleranceMinutes!,
+                }
+              : currentSchedule,
+          );
+
+          const window = evaluateAttendanceWindow(entryAt, schedule);
+
+          if (window === 'BEFORE_WINDOW') {
+            throw new ConflictException(
+              `La entrada estÃ¡ permitida desde las ${formatAttendanceTime(
+                schedule.earlyEntryTime,
+              )}.`,
+            );
+          }
+
+          if (window === 'AFTER_WINDOW') {
+            throw new ConflictException(
+              'El turno habitual ya finalizÃ³. Si corresponde, registra una recuperaciÃ³n.',
+            );
+          }
+
+          if (existing && window !== 'LATE') {
+            throw new ConflictException(
+              'Existe una falta anterior al lÃ­mite de tolerancia. Requiere revisiÃ³n manual.',
+            );
+          }
+
+          const actualShiftId = existing?.actualShiftId ?? shift.id;
+
+          if (existing?.recovery?.status === 'PLANNED') {
+            const recovery = existing.recovery;
+
+            await tx.attendanceRecovery.update({
+              where: {
+                id: recovery.id,
+              },
+
+              data: {
+                status: 'CANCELLED',
+                cancellationReason: 'El estudiante registrÃ³ su entrada al turno habitual.',
+                cancelledAt: entryAt,
+                cancelledBy: userId,
+              },
+            });
+
+            await this.audit.log(
+              {
+                module: 'ATTENDANCE',
+                action: 'CANCEL',
+                entity: 'AttendanceRecovery',
+                entityId: recovery.id,
+
+                previousData: {
+                  status: recovery.status,
+                },
+
+                newData: {
+                  status: 'CANCELLED',
+                  cancellationReason: 'Ingreso al turno habitual.',
+                },
+
+                description: 'CancelaciÃ³n de recuperaciÃ³n por ingreso al turno habitual.',
+
+                performedBy: userId,
+              },
+              tx,
+            );
+          }
+
+          const attendanceData = {
+            studentId: student.id,
+            enrollmentId: enrollment.id,
+            actualShiftId,
+            attendanceDate,
+            entryAt,
+            status: window,
+
+            registrationMethod: dto.registrationMethod,
+
+            scheduledEarlyEntryTime: schedule.earlyEntryTime,
+
+            scheduledEntryTime: schedule.entryTime,
+
+            scheduledExitTime: schedule.exitTime,
+
+            appliedToleranceMinutes: schedule.toleranceMinutes,
+
+            isRecovery: false,
+            isJustified: false,
+            justification: null,
+            justifiedAt: null,
+            justifiedBy: null,
+
+            observations: dto.observations?.trim() || existing?.observations || null,
+
+            registeredBy: userId,
+          } satisfies Prisma.AttendanceUncheckedCreateInput;
+
+          const attendance = existing
+            ? await tx.attendance.update({
+                where: {
+                  id: existing.id,
+                },
+
+                data: attendanceData,
+                select: attendanceSelect,
+              })
+            : await tx.attendance.create({
+                data: attendanceData,
+                select: attendanceSelect,
+              });
+
+          await this.audit.log(
+            {
+              module: 'ATTENDANCE',
+              action: existing ? 'UPDATE' : 'CREATE',
+              entity: 'Attendance',
+              entityId: attendance.id,
+
+              previousData: existing
+                ? {
+                    status: existing.status,
+                    registrationMethod: existing.registrationMethod,
+                    isJustified: existing.isJustified,
+                    justification: existing.justification,
+                    justifiedAt: existing.justifiedAt?.toISOString() ?? null,
+                    justifiedBy: existing.justifiedBy,
+                    observations: existing.observations,
+                  }
+                : undefined,
+
+              newData: {
+                studentId: student.id,
+                enrollmentId: enrollment.id,
+
+                attendanceDate: formatDateOnly(attendanceDate),
+
+                entryAt: entryAt.toISOString(),
+                status: window,
+                actualShiftId,
+
+                scheduledEarlyEntryTime: formatAttendanceTime(schedule.earlyEntryTime),
+
+                scheduledEntryTime: formatAttendanceTime(schedule.entryTime),
+
+                scheduledExitTime: formatAttendanceTime(schedule.exitTime),
+
+                appliedToleranceMinutes: schedule.toleranceMinutes,
+
+                registrationMethod: dto.registrationMethod,
+
+                convertedFromAbsence: existing !== null,
+              },
+
+              description: existing
+                ? `ConversiÃ³n de falta a tardanza de ${studentCode}`
+                : `Registro de asistencia de ${studentCode}`,
+
+              performedBy: userId,
+            },
+            tx,
+          );
+
+          return {
+            repeated: false,
+            convertedFromAbsence: existing !== null,
+
+            message: existing
+              ? 'Falta actualizada a tardanza.'
+              : window === 'LATE'
+                ? 'Tardanza registrada.'
+                : 'Asistencia registrada.',
+
+            attendance: this.serialize(attendance),
+          };
+        },
+
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 10000,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2002' || error.code === 'P2034')
+      ) {
+        const existing = await this.prisma.attendance.findFirst({
+          where: {
+            attendanceDate,
+
+            student: {
+              code: studentCode,
+            },
+          },
+
+          select: attendanceSelect,
+        });
+
+        if (existing && existing.status !== 'ABSENT') {
+          return {
+            repeated: true,
+            convertedFromAbsence: false,
+            message: 'El estudiante ya registrÃ³ su asistencia.',
+            attendance: this.serialize(existing),
+          };
+        }
+
+        throw new ConflictException(
+          'El registro cambiÃ³ durante la operaciÃ³n. Vuelve a intentarlo.',
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  async findAll(dto: QueryAttendanceDto) {
+    const attendanceDate = dto.date ? parseDateOnly(dto.date) : todayDateOnly();
+
+    const page = dto.page ?? 1;
+    const limit = dto.limit ?? 20;
+
+    const where: Prisma.AttendanceWhereInput = {
+      attendanceDate,
+    };
+
+    if (dto.status && dto.status !== AttendanceFilter.ALL) {
+      where.status = dto.status;
+    }
+
+    if (dto.academicPeriodId || dto.cycleId || dto.cycleGroupId) {
+      where.enrollment = {
+        ...(dto.cycleId ? { cycleId: dto.cycleId } : {}),
+
+        ...(dto.cycleGroupId ? { cycleGroupId: dto.cycleGroupId } : {}),
+
+        ...(dto.academicPeriodId
+          ? {
+              cycle: {
+                academicPeriodId: dto.academicPeriodId,
+              },
+            }
+          : {}),
+      };
+    }
+
+    if (dto.search?.trim()) {
+      const terms = dto.search.trim().split(/\s+/);
+
+      where.AND = terms.map((term) => ({
+        student: {
+          OR: [
+            {
+              code: {
+                contains: term,
+                mode: 'insensitive',
+              },
+            },
+            {
+              firstNames: {
+                contains: term,
+                mode: 'insensitive',
+              },
+            },
+            {
+              lastNames: {
+                contains: term,
+                mode: 'insensitive',
+              },
+            },
+            {
+              dni: {
+                contains: term,
+              },
+            },
+          ],
+        },
+      }));
+    }
+
+    const [rows, total] = await this.prisma.$transaction(
+      [
+        this.prisma.attendance.findMany({
+          where,
+          select: attendanceSelect,
+
+          orderBy: [
+            {
+              entryAt: {
+                sort: 'desc',
+                nulls: 'last',
+              },
+            },
+            {
+              id: 'desc',
+            },
+          ],
+
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+
+        this.prisma.attendance.count({
+          where,
+        }),
+      ],
+
+      {
+        isolationLevel: 'RepeatableRead',
+      },
+    );
+
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      date: formatDateOnly(attendanceDate),
+
+      data: rows.map((row) => this.serialize(row)),
+
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+
+  private serialize(attendance: AttendanceRecord) {
+    const recovery = attendance.recovery;
+
+    const displayStatus =
+      attendance.status === 'ABSENT' && recovery?.status === 'COMPLETED'
+        ? 'RECOVERED'
+        : attendance.status === 'ABSENT' && attendance.isJustified
+          ? 'JUSTIFIED_ABSENT'
+          : attendance.status === 'LATE' && attendance.isJustified
+            ? 'JUSTIFIED_LATE'
+            : attendance.status;
+
+    return {
+      ...attendance,
+
+      displayStatus,
+
+      attendanceDate: formatDateOnly(attendance.attendanceDate),
+
+      entryAt: attendance.entryAt?.toISOString() ?? null,
+
+      scheduledEarlyEntryTime: formatAttendanceTime(attendance.scheduledEarlyEntryTime),
+
+      scheduledEntryTime: formatAttendanceTime(attendance.scheduledEntryTime),
+
+      scheduledExitTime: formatAttendanceTime(attendance.scheduledExitTime),
+
+      justifiedAt: attendance.justifiedAt?.toISOString() ?? null,
+
+      recovery: recovery
+        ? {
+            ...recovery,
+
+            recoveryDate: formatDateOnly(recovery.recoveryDate),
+
+            entryAt: recovery.entryAt?.toISOString() ?? null,
+          }
+        : null,
+    };
+  }
+}
+
+========== attendance-recoveries.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { formatDateOnly, parseDateOnly } from '../../common/utils/date.util';
+
+import {
+  getAttendanceDate,
+  getIsoWeekday,
+  getLimaTimeSeconds,
+  getScheduleTimeSeconds,
+  formatAttendanceTime,
+  resolveAttendanceSchedule,
+  validateAttendanceSchedule,
+  evaluateAttendanceWindow,
+} from './attendance-time.util';
+
+import { schedulesOverlap } from './attendance-recovery-overlap.util';
+
+import {
+  ScheduleRecoveryDto,
+  CancelRecoveryDto,
+  QueryRecoveriesDto,
+} from './dto/attendance-recovery.dto';
+
+const recoverySelect = {
+  id: true,
+  attendanceId: true,
+  cycleId: true,
+  cycleGroupId: true,
+  shiftId: true,
+  recoveryDate: true,
+  status: true,
+  entryAt: true,
+  scheduledEarlyEntryTime: true,
+  scheduledEntryTime: true,
+  scheduledExitTime: true,
+  appliedToleranceMinutes: true,
+  attendanceStatus: true,
+  observations: true,
+  cancellationReason: true,
+  registeredBy: true,
+  confirmedBy: true,
+  cancelledBy: true,
+  confirmedAt: true,
+  cancelledAt: true,
+  createdAt: true,
+  updatedAt: true,
+
+  attendance: {
+    select: {
+      id: true,
+      studentId: true,
+      enrollmentId: true,
+      attendanceDate: true,
+      status: true,
+      isJustified: true,
+      justification: true,
+      actualShiftId: true,
+      scheduledExitTime: true,
+
+      student: {
+        select: {
+          id: true,
+          code: true,
+          firstNames: true,
+          lastNames: true,
+          isActive: true,
+        },
+      },
+
+      enrollment: {
+        select: {
+          id: true,
+
+          cycle: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+
+          cycleGroup: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+        },
+      },
+    },
+  },
+
+  cycle: {
+    select: {
+      id: true,
+      name: true,
+
+      academicPeriod: {
+        select: {
+          id: true,
+          code: true,
+        },
+      },
+    },
+  },
+
+  cycleGroup: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+
+  shift: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+} satisfies Prisma.AttendanceRecoverySelect;
+
+type RecoveryRecord = Prisma.AttendanceRecoveryGetPayload<{
+  select: typeof recoverySelect;
+}>;
+
+type RecoverySchedule = ReturnType<typeof validateAttendanceSchedule>;
+
+@Injectable()
+export class AttendanceRecoveriesService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  schedule(dto: ScheduleRecoveryDto, userId: string) {
+    return this.save(dto, userId, false);
+  }
+
+  registerImmediate(dto: ScheduleRecoveryDto, userId: string) {
+    return this.save(dto, userId, true);
+  }
+
+  private async save(dto: ScheduleRecoveryDto, userId: string, immediate: boolean) {
+    const now = new Date();
+    const today = getAttendanceDate(now);
+    const recoveryDate = parseDateOnly(dto.recoveryDate);
+
+    if (recoveryDate < today) {
+      throw new BadRequestException('No puedes programar una recuperaciÃ³n para una fecha pasada.');
+    }
+
+    if (immediate && recoveryDate.getTime() !== today.getTime()) {
+      throw new BadRequestException('La recuperaciÃ³n inmediata debe corresponder al dÃ­a actual.');
+    }
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const attendance = await tx.attendance.findUnique({
+            where: {
+              id: dto.attendanceId,
+            },
+
+            select: {
+              id: true,
+              studentId: true,
+              status: true,
+              attendanceDate: true,
+              actualShiftId: true,
+              scheduledEntryTime: true,
+              scheduledExitTime: true,
+
+              student: {
+                select: {
+                  code: true,
+                  isActive: true,
+                },
+              },
+
+              enrollment: {
+                select: {
+                  cycleId: true,
+                  cycleGroupId: true,
+                },
+              },
+            },
+          });
+
+          if (!attendance) {
+            throw new NotFoundException('La asistencia original no existe.');
+          }
+
+          if (attendance.status !== 'ABSENT') {
+            throw new ConflictException('Solo se pueden recuperar faltas.');
+          }
+
+          if (!attendance.student.isActive) {
+            throw new ConflictException('El estudiante estÃ¡ inactivo.');
+          }
+
+          if (attendance.attendanceDate > today) {
+            throw new ConflictException('No se puede recuperar una falta futura.');
+          }
+
+          if (recoveryDate < attendance.attendanceDate) {
+            throw new BadRequestException('La recuperaciÃ³n no puede ser anterior a la falta.');
+          }
+
+          const current = await tx.attendanceRecovery.findUnique({
+            where: {
+              attendanceId: attendance.id,
+            },
+
+            select: recoverySelect,
+          });
+
+          if (current?.status === 'COMPLETED') {
+            throw new ConflictException('Esta falta ya fue recuperada.');
+          }
+
+          const sameDate = recoveryDate.getTime() === attendance.attendanceDate.getTime();
+
+          const sameAssignment =
+            attendance.enrollment.cycleId === dto.cycleId &&
+            attendance.enrollment.cycleGroupId === (dto.cycleGroupId ?? null) &&
+            attendance.actualShiftId === dto.shiftId;
+
+          if (sameDate && sameAssignment) {
+            throw new ConflictException(
+              'Para ingresar a su turno habitual utiliza el registro ordinario de asistencia.',
+            );
+          }
+
+          const schedule = await this.loadSchedule(
+            tx,
+            dto.cycleId,
+            dto.cycleGroupId ?? null,
+            dto.shiftId,
+            recoveryDate,
+            today,
+          );
+
+          if (
+            recoveryDate.getTime() === today.getTime() &&
+            getLimaTimeSeconds(now) > schedule.exitSeconds
+          ) {
+            throw new ConflictException('El turno de recuperaciÃ³n ya finalizÃ³.');
+          }
+
+          await this.validateAvailability(
+            tx,
+            attendance.studentId,
+            recoveryDate,
+            schedule,
+            current?.id ?? null,
+          );
+
+          let attendanceStatus: 'PRESENT' | 'LATE' | null = null;
+
+          if (immediate) {
+            attendanceStatus = this.getEntryStatus(now, schedule);
+          }
+
+          const completed = attendanceStatus !== null;
+
+          const data = {
+            attendanceId: attendance.id,
+            cycleId: dto.cycleId,
+            cycleGroupId: dto.cycleGroupId ?? null,
+            shiftId: dto.shiftId,
+            recoveryDate,
+
+            status: completed ? ('COMPLETED' as const) : ('PLANNED' as const),
+
+            entryAt: completed ? now : null,
+
+            scheduledEarlyEntryTime: schedule.earlyEntryTime,
+
+            scheduledEntryTime: schedule.entryTime,
+
+            scheduledExitTime: schedule.exitTime,
+
+            appliedToleranceMinutes: schedule.toleranceMinutes,
+
+            attendanceStatus,
+
+            observations:
+              dto.observations !== undefined
+                ? dto.observations?.trim() || null
+                : (current?.observations ?? null),
+
+            cancellationReason: null,
+            registeredBy: userId,
+            confirmedBy: completed ? userId : null,
+            confirmedAt: completed ? now : null,
+            cancelledBy: null,
+            cancelledAt: null,
+          } satisfies Prisma.AttendanceRecoveryUncheckedCreateInput;
+
+          const saved = current
+            ? await tx.attendanceRecovery.update({
+                where: {
+                  id: current.id,
+                },
+
+                data,
+                select: recoverySelect,
+              })
+            : await tx.attendanceRecovery.create({
+                data,
+                select: recoverySelect,
+              });
+
+          await this.audit.log(
+            {
+              module: 'ATTENDANCE',
+              action: current ? 'UPDATE' : 'CREATE',
+              entity: 'AttendanceRecovery',
+              entityId: saved.id,
+
+              previousData: current ? this.snapshot(current) : undefined,
+
+              newData: this.snapshot(saved),
+
+              description: completed
+                ? `RecuperaciÃ³n inmediata de ${attendance.student.code}.`
+                : current
+                  ? `ReprogramaciÃ³n de recuperaciÃ³n de ${attendance.student.code}.`
+                  : `ProgramaciÃ³n de recuperaciÃ³n de ${attendance.student.code}.`,
+
+              performedBy: userId,
+            },
+            tx,
+          );
+
+          return this.serialize(saved);
+        },
+
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 10000,
+        },
+      );
+    } catch (error) {
+      this.handleTransactionError(error);
+    }
+  }
+
+  async confirm(id: number, userId: string) {
+    const now = new Date();
+    const today = getAttendanceDate(now);
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const current = await tx.attendanceRecovery.findUnique({
+            where: { id },
+            select: recoverySelect,
+          });
+
+          if (!current) {
+            throw new NotFoundException('La recuperaciÃ³n no existe.');
+          }
+
+          if (current.status === 'COMPLETED') {
+            return this.serialize(current);
+          }
+
+          if (current.status !== 'PLANNED') {
+            throw new ConflictException('La recuperaciÃ³n no estÃ¡ pendiente.');
+          }
+
+          if (current.attendance.status !== 'ABSENT') {
+            throw new ConflictException('La asistencia original ya no corresponde a una falta.');
+          }
+
+          if (!current.attendance.student.isActive) {
+            throw new ConflictException('El estudiante estÃ¡ inactivo.');
+          }
+
+          if (current.recoveryDate.getTime() !== today.getTime()) {
+            throw new ConflictException(
+              'La recuperaciÃ³n solo puede confirmarse en su fecha programada.',
+            );
+          }
+
+          const schedule = await this.loadSchedule(
+            tx,
+            current.cycleId,
+            current.cycleGroupId,
+            current.shiftId,
+            today,
+            today,
+          );
+
+          const attendanceStatus = this.getEntryStatus(now, schedule);
+
+          await this.validateAvailability(
+            tx,
+            current.attendance.studentId,
+            today,
+            schedule,
+            current.id,
+          );
+
+          const saved = await tx.attendanceRecovery.update({
+            where: { id },
+
+            data: {
+              status: 'COMPLETED',
+              attendanceStatus,
+              entryAt: now,
+              confirmedAt: now,
+              confirmedBy: userId,
+
+              scheduledEarlyEntryTime: schedule.earlyEntryTime,
+
+              scheduledEntryTime: schedule.entryTime,
+
+              scheduledExitTime: schedule.exitTime,
+
+              appliedToleranceMinutes: schedule.toleranceMinutes,
+            },
+
+            select: recoverySelect,
+          });
+
+          await this.audit.log(
+            {
+              module: 'ATTENDANCE',
+              action: 'UPDATE',
+              entity: 'AttendanceRecovery',
+              entityId: id,
+
+              previousData: this.snapshot(current),
+              newData: this.snapshot(saved),
+
+              description: `ConfirmaciÃ³n de recuperaciÃ³n de ${current.attendance.student.code}.`,
+
+              performedBy: userId,
+            },
+            tx,
+          );
+
+          return this.serialize(saved);
+        },
+
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 10000,
+        },
+      );
+    } catch (error) {
+      this.handleTransactionError(error);
+    }
+  }
+
+  async cancel(id: number, dto: CancelRecoveryDto, userId: string) {
+    const reason = dto.reason.trim();
+
+    if (reason.length < 3) {
+      throw new BadRequestException('Ingresa el motivo de cancelaciÃ³n.');
+    }
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const current = await tx.attendanceRecovery.findUnique({
+            where: { id },
+            select: recoverySelect,
+          });
+
+          if (!current) {
+            throw new NotFoundException('La recuperaciÃ³n no existe.');
+          }
+
+          if (current.status === 'COMPLETED') {
+            throw new ConflictException('No se puede cancelar una recuperaciÃ³n completada.');
+          }
+
+          if (current.status === 'CANCELLED') {
+            if (current.cancellationReason === reason) {
+              return this.serialize(current);
+            }
+
+            throw new ConflictException('La recuperaciÃ³n ya estÃ¡ cancelada.');
+          }
+
+          const saved = await tx.attendanceRecovery.update({
+            where: { id },
+
+            data: {
+              status: 'CANCELLED',
+              cancellationReason: reason,
+              cancelledAt: new Date(),
+              cancelledBy: userId,
+            },
+
+            select: recoverySelect,
+          });
+
+          await this.audit.log(
+            {
+              module: 'ATTENDANCE',
+              action: 'CANCEL',
+              entity: 'AttendanceRecovery',
+              entityId: id,
+
+              previousData: this.snapshot(current),
+              newData: this.snapshot(saved),
+
+              description: 'CancelaciÃ³n de recuperaciÃ³n de asistencia.',
+
+              performedBy: userId,
+            },
+            tx,
+          );
+
+          return this.serialize(saved);
+        },
+
+        {
+          isolationLevel: 'Serializable',
+        },
+      );
+    } catch (error) {
+      this.handleTransactionError(error);
+    }
+  }
+
+  async findOne(id: number) {
+    const recovery = await this.prisma.attendanceRecovery.findUnique({
+      where: { id },
+      select: recoverySelect,
+    });
+
+    if (!recovery) {
+      throw new NotFoundException('La recuperaciÃ³n no existe.');
+    }
+
+    return this.serialize(recovery);
+  }
+
+  async findAll(dto: QueryRecoveriesDto) {
+    const page = dto.page ?? 1;
+    const limit = dto.limit ?? 20;
+
+    const where: Prisma.AttendanceRecoveryWhereInput = {};
+
+    if (dto.date) {
+      where.recoveryDate = parseDateOnly(dto.date);
+    }
+
+    if (dto.status) {
+      where.status = dto.status;
+    }
+
+    if (dto.cycleId) {
+      where.cycleId = dto.cycleId;
+    }
+
+    if (dto.shiftId) {
+      where.shiftId = dto.shiftId;
+    }
+
+    if (dto.studentId) {
+      where.attendance = {
+        studentId: dto.studentId,
+      };
+    }
+
+    if (dto.search?.trim()) {
+      const terms = dto.search.trim().split(/\s+/);
+
+      where.AND = terms.map((term) => ({
+        attendance: {
+          student: {
+            OR: [
+              {
+                code: {
+                  contains: term,
+                  mode: 'insensitive',
+                },
+              },
+              {
+                firstNames: {
+                  contains: term,
+                  mode: 'insensitive',
+                },
+              },
+              {
+                lastNames: {
+                  contains: term,
+                  mode: 'insensitive',
+                },
+              },
+              {
+                dni: {
+                  contains: term,
+                },
+              },
+            ],
+          },
+        },
+      }));
+    }
+
+    const [rows, total] = await this.prisma.$transaction(
+      [
+        this.prisma.attendanceRecovery.findMany({
+          where,
+          select: recoverySelect,
+
+          orderBy: [{ recoveryDate: 'desc' }, { id: 'desc' }],
+
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+
+        this.prisma.attendanceRecovery.count({
+          where,
+        }),
+      ],
+
+      {
+        isolationLevel: 'RepeatableRead',
+      },
+    );
+
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      data: rows.map((row) => this.serialize(row)),
+
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
+  }
+
+  private async validateAvailability(
+    tx: Prisma.TransactionClient,
+    studentId: number,
+    recoveryDate: Date,
+    schedule: RecoverySchedule,
+    excludedRecoveryId: number | null,
+  ) {
+    const [recoveries, ordinaryAttendance] = await Promise.all([
+      tx.attendanceRecovery.findMany({
+        where: {
+          recoveryDate,
+
+          status: {
+            in: ['PLANNED', 'COMPLETED'],
+          },
+
+          attendance: {
+            studentId,
+          },
+
+          ...(excludedRecoveryId !== null
+            ? {
+                id: {
+                  not: excludedRecoveryId,
+                },
+              }
+            : {}),
+        },
+
+        select: {
+          id: true,
+          scheduledEntryTime: true,
+          scheduledExitTime: true,
+
+          shift: {
+            select: {
+              name: true,
+            },
+          },
+        },
+      }),
+
+      tx.attendance.findUnique({
+        where: {
+          studentId_attendanceDate: {
+            studentId,
+            attendanceDate: recoveryDate,
+          },
+        },
+
+        select: {
+          id: true,
+          status: true,
+          scheduledEntryTime: true,
+          scheduledExitTime: true,
+        },
+      }),
+    ]);
+
+    for (const recovery of recoveries) {
+      if (!recovery.scheduledEntryTime || !recovery.scheduledExitTime) {
+        throw new ConflictException(
+          'Existe otra recuperaciÃ³n sin un horario vÃ¡lido. Revisa su programaciÃ³n.',
+        );
+      }
+
+      if (
+        schedulesOverlap(
+          schedule.entryTime,
+          schedule.exitTime,
+          recovery.scheduledEntryTime,
+          recovery.scheduledExitTime,
+        )
+      ) {
+        throw new ConflictException(
+          `El estudiante ya tiene una recuperaciÃ³n en un horario superpuesto: ${recovery.shift.name}.`,
+        );
+      }
+    }
+
+    if (!ordinaryAttendance) {
+      return;
+    }
+
+    if (!ordinaryAttendance.scheduledEntryTime || !ordinaryAttendance.scheduledExitTime) {
+      throw new ConflictException(
+        'La asistencia ordinaria del dÃ­a no tiene un horario verificable. Requiere revisiÃ³n manual.',
+      );
+    }
+
+    if (
+      schedulesOverlap(
+        schedule.entryTime,
+        schedule.exitTime,
+        ordinaryAttendance.scheduledEntryTime,
+        ordinaryAttendance.scheduledExitTime,
+      )
+    ) {
+      throw new ConflictException(
+        'El horario de recuperaciÃ³n se superpone con el turno habitual del estudiante.',
+      );
+    }
+
+    if (
+      ordinaryAttendance.status === 'ABSENT' &&
+      getScheduleTimeSeconds(schedule.entryTime) <
+        getScheduleTimeSeconds(ordinaryAttendance.scheduledExitTime)
+    ) {
+      throw new ConflictException(
+        'La recuperaciÃ³n del mismo dÃ­a debe realizarse despuÃ©s del turno habitual registrado como falta.',
+      );
+    }
+  }
+
+  private getEntryStatus(now: Date, schedule: RecoverySchedule): 'PRESENT' | 'LATE' {
+    const window = evaluateAttendanceWindow(now, schedule);
+
+    if (window === 'BEFORE_WINDOW') {
+      throw new ConflictException(
+        `El ingreso estÃ¡ permitido desde las ${formatAttendanceTime(schedule.earlyEntryTime)}.`,
+      );
+    }
+
+    if (window === 'AFTER_WINDOW') {
+      throw new ConflictException('El turno de recuperaciÃ³n ya finalizÃ³.');
+    }
+
+    return window;
+  }
+
+  private async loadSchedule(
+    tx: Prisma.TransactionClient,
+    cycleId: number,
+    cycleGroupId: number | null,
+    shiftId: number,
+    recoveryDate: Date,
+    today: Date,
+  ) {
+    const dayOfWeek = getIsoWeekday(recoveryDate);
+
+    const [cycle, shift, group] = await Promise.all([
+      tx.cycle.findUnique({
+        where: {
+          id: cycleId,
+        },
+
+        select: {
+          id: true,
+          academicPeriodId: true,
+          status: true,
+          startDate: true,
+          endDate: true,
+          attendanceDays: true,
+
+          academicPeriod: {
+            select: {
+              status: true,
+              startDate: true,
+              endDate: true,
+            },
+          },
+        },
+      }),
+
+      tx.shift.findUnique({
+        where: {
+          id: shiftId,
+        },
+
+        select: {
+          id: true,
+          isActive: true,
+          earlyEntryTime: true,
+          startTime: true,
+          endTime: true,
+          toleranceMinutes: true,
+        },
+      }),
+
+      cycleGroupId !== null
+        ? tx.cycleGroup.findFirst({
+            where: {
+              id: cycleGroupId,
+              cycleId,
+            },
+
+            select: {
+              id: true,
+              shiftId: true,
+              modality: true,
+              isActive: true,
+              earlyEntryTime: true,
+              entryTime: true,
+              exitTime: true,
+              toleranceMinutes: true,
+
+              schedules: {
+                where: {
+                  dayOfWeek,
+                },
+
+                select: {
+                  earlyEntryTime: true,
+                  entryTime: true,
+                  exitTime: true,
+                  toleranceMinutes: true,
+                },
+              },
+            },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    if (!cycle) {
+      throw new NotFoundException('El ciclo de recuperaciÃ³n no existe.');
+    }
+
+    if (!shift) {
+      throw new NotFoundException('El turno de recuperaciÃ³n no existe.');
+    }
+
+    if (!shift.isActive) {
+      throw new ConflictException('El turno de recuperaciÃ³n estÃ¡ inactivo.');
+    }
+
+    if (cycleGroupId !== null && !group) {
+      throw new NotFoundException('El grupo no pertenece al ciclo seleccionado.');
+    }
+
+    if (group && !group.isActive) {
+      throw new ConflictException('El grupo de recuperaciÃ³n estÃ¡ inactivo.');
+    }
+
+    if (group?.modality === 'VIRTUAL') {
+      throw new ConflictException('El grupo seleccionado es exclusivamente virtual.');
+    }
+
+    if (group?.shiftId && group.shiftId !== shiftId) {
+      throw new ConflictException('El turno no coincide con el grupo seleccionado.');
+    }
+
+    if (
+      !['ACTIVE', 'PLANNED'].includes(cycle.status) ||
+      recoveryDate < cycle.startDate ||
+      recoveryDate > cycle.endDate
+    ) {
+      throw new ConflictException('La fecha de recuperaciÃ³n no corresponde a un ciclo disponible.');
+    }
+
+    const period = cycle.academicPeriod;
+
+    if (
+      !['ACTIVE', 'PLANNED'].includes(period.status) ||
+      recoveryDate < period.startDate ||
+      recoveryDate > period.endDate
+    ) {
+      throw new ConflictException(
+        'La fecha de recuperaciÃ³n no corresponde a un periodo disponible.',
+      );
+    }
+
+    if (
+      recoveryDate.getTime() === today.getTime() &&
+      (cycle.status !== 'ACTIVE' || period.status !== 'ACTIVE')
+    ) {
+      throw new ConflictException(
+        'El ciclo y periodo deben estar activos para recuperar una falta hoy.',
+      );
+    }
+
+    const events = await tx.academicCalendar.findMany({
+      where: {
+        academicPeriodId: cycle.academicPeriodId,
+        eventDate: recoveryDate,
+        isActive: true,
+
+        OR: [{ cycleId: null }, { cycleId }],
+      },
+
+      select: {
+        cycleId: true,
+        title: true,
+        requiresAttendance: true,
+      },
+    });
+
+    const specificEvents = events.filter((event) => event.cycleId === cycleId);
+
+    const applicableEvents = specificEvents.length > 0 ? specificEvents : events;
+
+    const suspended = applicableEvents.find((event) => !event.requiresAttendance);
+
+    if (suspended) {
+      throw new ConflictException(`No se puede recuperar la falta: ${suspended.title}.`);
+    }
+
+    const specialClass = applicableEvents.some((event) => event.requiresAttendance);
+
+    if (!specialClass && !cycle.attendanceDays.includes(dayOfWeek)) {
+      throw new ConflictException('No hay clases en la fecha seleccionada.');
+    }
+
+    return validateAttendanceSchedule(
+      resolveAttendanceSchedule(group?.schedules[0] ?? null, group, shift),
+    );
+  }
+
+  private snapshot(recovery: RecoveryRecord) {
+    return {
+      attendanceId: recovery.attendanceId,
+      cycleId: recovery.cycleId,
+      cycleGroupId: recovery.cycleGroupId,
+      shiftId: recovery.shiftId,
+
+      recoveryDate: formatDateOnly(recovery.recoveryDate),
+
+      status: recovery.status,
+      attendanceStatus: recovery.attendanceStatus,
+
+      entryAt: recovery.entryAt?.toISOString() ?? null,
+
+      scheduledEarlyEntryTime: formatAttendanceTime(recovery.scheduledEarlyEntryTime),
+
+      scheduledEntryTime: formatAttendanceTime(recovery.scheduledEntryTime),
+
+      scheduledExitTime: formatAttendanceTime(recovery.scheduledExitTime),
+
+      appliedToleranceMinutes: recovery.appliedToleranceMinutes,
+
+      observations: recovery.observations,
+      cancellationReason: recovery.cancellationReason,
+      registeredBy: recovery.registeredBy,
+      confirmedBy: recovery.confirmedBy,
+      cancelledBy: recovery.cancelledBy,
+
+      confirmedAt: recovery.confirmedAt?.toISOString() ?? null,
+
+      cancelledAt: recovery.cancelledAt?.toISOString() ?? null,
+    };
+  }
+
+  private serialize(recovery: RecoveryRecord) {
+    return {
+      id: recovery.id,
+
+      ...this.snapshot(recovery),
+
+      attendance: {
+        ...recovery.attendance,
+
+        attendanceDate: formatDateOnly(recovery.attendance.attendanceDate),
+
+        scheduledExitTime: formatAttendanceTime(recovery.attendance.scheduledExitTime),
+      },
+
+      cycle: recovery.cycle,
+      cycleGroup: recovery.cycleGroup,
+      shift: recovery.shift,
+
+      createdAt: recovery.createdAt.toISOString(),
+      updatedAt: recovery.updatedAt.toISOString(),
+    };
+  }
+
+  private handleTransactionError(error: unknown): never {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      (error.code === 'P2034' || error.code === 'P2002')
+    ) {
+      throw new ConflictException(
+        'La recuperaciÃ³n cambiÃ³ durante la operaciÃ³n. Actualiza la informaciÃ³n y vuelve a intentarlo.',
+      );
+    }
+
+    throw error;
+  }
+}
+
+========== attendance-roll-call.service.ts ==========
+
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { formatDateOnly, parseDateOnly } from '../../common/utils/date.util';
+
+import {
+  getAttendanceDate,
+  getIsoWeekday,
+  getLimaTimeSeconds,
+  formatAttendanceTime,
+  resolveAttendanceSchedule,
+  validateAttendanceSchedule,
+} from './attendance-time.util';
+
+import { QueryRollCallDto, SaveRollCallDto } from './dto/attendance-roll-call.dto';
+
+import { updateRollCallAttendances } from './attendance-roll-call-update.util';
+
+const shiftSelect = {
+  id: true,
+  name: true,
+  isActive: true,
+  earlyEntryTime: true,
+  startTime: true,
+  endTime: true,
+  toleranceMinutes: true,
+} satisfies Prisma.ShiftSelect;
+
+const attendanceSelect = {
+  id: true,
+  studentId: true,
+  enrollmentId: true,
+  actualShiftId: true,
+  status: true,
+  entryAt: true,
+  registrationMethod: true,
+  isJustified: true,
+  justification: true,
+  observations: true,
+
+  scheduledEarlyEntryTime: true,
+  scheduledEntryTime: true,
+  scheduledExitTime: true,
+  appliedToleranceMinutes: true,
+
+  recovery: {
+    select: {
+      id: true,
+      status: true,
+    },
+  },
+} satisfies Prisma.AttendanceSelect;
+
+type RollCallAttendance = Prisma.AttendanceGetPayload<{
+  select: typeof attendanceSelect;
+}>;
+
+@Injectable()
+export class AttendanceRollCallService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async findAll(dto: QueryRollCallDto) {
+    const now = new Date();
+    const date = getAttendanceDate(now);
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const context = await this.loadContext(tx, dto.cycleGroupId, date);
+
+        const attendanceByStudent = new Map(
+          context.attendances.map((attendance) => [attendance.studentId, attendance]),
+        );
+
+        return {
+          date: formatDateOnly(date),
+
+          group: {
+            id: context.group.id,
+            name: context.group.name,
+            modality: context.group.modality,
+
+            cycle: {
+              id: context.group.cycle.id,
+              name: context.group.cycle.name,
+            },
+          },
+
+          students: context.enrollments.map((enrollment) => {
+            const attendance = attendanceByStudent.get(enrollment.studentId) ?? null;
+
+            const locked =
+              enrollment.activeEnrollmentCount > 1 || this.isLocked(attendance, enrollment.id);
+
+            return {
+              enrollmentId: enrollment.id,
+              student: enrollment.student,
+
+              modality: enrollment.modality ?? context.group.modality ?? 'PRESENTIAL',
+
+              attendance: attendance
+                ? {
+                    id: attendance.id,
+                    status: attendance.status,
+                    entryAt: attendance.entryAt?.toISOString() ?? null,
+                    registrationMethod: attendance.registrationMethod,
+                    isJustified: attendance.isJustified,
+                    justification: attendance.justification,
+                    observations: attendance.observations,
+                    recoveryStatus: attendance.recovery?.status ?? null,
+                  }
+                : null,
+
+              locked,
+
+              lockReason:
+                enrollment.activeEnrollmentCount > 1
+                  ? 'El estudiante tiene mÃ¡s de una matrÃ­cula vigente.'
+                  : locked
+                    ? 'La asistencia ya estÃ¡ registrada o protegida.'
+                    : null,
+            };
+          }),
+        };
+      },
+      {
+        isolationLevel: 'RepeatableRead',
+      },
+    );
+  }
+
+  async save(dto: SaveRollCallDto, userId: string) {
+    const now = new Date();
+    const date = getAttendanceDate(now);
+    const requestedDate = parseDateOnly(dto.date);
+    const currentSeconds = getLimaTimeSeconds(now);
+
+    if (requestedDate.getTime() !== date.getTime()) {
+      throw new BadRequestException(
+        'El pase de lista solo permite registrar asistencias del dÃ­a actual.',
+      );
+    }
+
+    const enrollmentIds = dto.items.map((item) => item.enrollmentId);
+
+    if (new Set(enrollmentIds).size !== enrollmentIds.length) {
+      throw new BadRequestException('La lista contiene matrÃ­culas repetidas.');
+    }
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const context = await this.loadContext(tx, dto.cycleGroupId, date);
+
+          const enrollmentById = new Map(
+            context.enrollments.map((enrollment) => [enrollment.id, enrollment]),
+          );
+
+          const attendanceByStudent = new Map(
+            context.attendances.map((attendance) => [attendance.studentId, attendance]),
+          );
+
+          const inserts: Prisma.AttendanceCreateManyInput[] = [];
+
+          const updates: {
+            attendanceId: number;
+            status: 'PRESENT' | 'LATE' | 'ABSENT';
+            observations: string | null;
+          }[] = [];
+
+          const auditChanges: {
+            enrollmentId: number;
+            studentId: number;
+            attendanceId: number | null;
+            previousStatus: string | null;
+            previousRegistrationMethod: string | null;
+            previousObservations: string | null;
+            status: string;
+            observations: string | null;
+            scheduledEarlyEntryTime: string | null;
+            scheduledEntryTime: string | null;
+            scheduledExitTime: string | null;
+            appliedToleranceMinutes: number | null;
+          }[] = [];
+
+          let unchanged = 0;
+
+          for (const item of dto.items) {
+            const enrollment = enrollmentById.get(item.enrollmentId);
+
+            if (!enrollment) {
+              throw new BadRequestException(
+                `La matrÃ­cula ${item.enrollmentId} no pertenece a la lista vigente.`,
+              );
+            }
+
+            if (enrollment.activeEnrollmentCount > 1) {
+              throw new ConflictException(
+                `El estudiante ${enrollment.student.code} tiene mÃ¡s de una matrÃ­cula vigente.`,
+              );
+            }
+
+            const existing = attendanceByStudent.get(enrollment.studentId) ?? null;
+
+            if (this.isLocked(existing, enrollment.id)) {
+              throw new ConflictException(
+                `La asistencia de ${enrollment.student.code} estÃ¡ protegida.`,
+              );
+            }
+
+            const observations =
+              item.observations !== undefined
+                ? item.observations?.trim() || null
+                : (existing?.observations ?? null);
+
+            if (
+              existing &&
+              existing.status === item.status &&
+              existing.observations === observations
+            ) {
+              unchanged++;
+              continue;
+            }
+
+            const modality = enrollment.modality ?? context.group.modality ?? 'PRESENTIAL';
+
+            const isVirtual = modality === 'VIRTUAL';
+
+            const shift = enrollment.shift ?? context.group.shift ?? null;
+
+            if (context.group.shiftId && shift?.id !== context.group.shiftId) {
+              throw new ConflictException(
+                `El turno de ${enrollment.student.code} no coincide con el grupo.`,
+              );
+            }
+
+            if (!isVirtual && (!shift || !shift.isActive)) {
+              throw new ConflictException(
+                `El turno de ${enrollment.student.code} no estÃ¡ disponible.`,
+              );
+            }
+
+            const resolved = resolveAttendanceSchedule(
+              context.group.schedules[0] ?? null,
+              context.group,
+              shift,
+            );
+
+            const scheduledValues = existing
+              ? {
+                  earlyEntryTime: existing.scheduledEarlyEntryTime,
+                  entryTime: existing.scheduledEntryTime,
+                  exitTime: existing.scheduledExitTime,
+                  toleranceMinutes: existing.appliedToleranceMinutes,
+                }
+              : resolved;
+
+            let schedule: ReturnType<typeof validateAttendanceSchedule> | null = null;
+
+            if (!isVirtual) {
+              if (scheduledValues.toleranceMinutes === null) {
+                throw new ConflictException(
+                  `El horario histÃ³rico de ${enrollment.student.code} estÃ¡ incompleto.`,
+                );
+              }
+
+              schedule = validateAttendanceSchedule({
+                ...scheduledValues,
+                toleranceMinutes: scheduledValues.toleranceMinutes,
+              });
+
+              if (currentSeconds < schedule.earlySeconds) {
+                throw new ConflictException(
+                  `TodavÃ­a no comienza el horario permitido de ${enrollment.student.code}.`,
+                );
+              }
+
+              if (item.status === 'ABSENT' && currentSeconds <= schedule.deadlineSeconds) {
+                throw new ConflictException(
+                  `La tolerancia de ${enrollment.student.code} todavÃ­a no finaliza.`,
+                );
+              }
+            }
+
+            const data = {
+              studentId: enrollment.studentId,
+              enrollmentId: enrollment.id,
+
+              actualShiftId: existing ? existing.actualShiftId : (shift?.id ?? null),
+
+              attendanceDate: date,
+
+              entryAt: item.status === 'ABSENT' ? null : now,
+
+              status: item.status,
+              registrationMethod: 'BULK' as const,
+
+              scheduledEarlyEntryTime: existing
+                ? existing.scheduledEarlyEntryTime
+                : (schedule?.earlyEntryTime ?? null),
+
+              scheduledEntryTime: existing
+                ? existing.scheduledEntryTime
+                : (schedule?.entryTime ?? null),
+
+              scheduledExitTime: existing
+                ? existing.scheduledExitTime
+                : (schedule?.exitTime ?? null),
+
+              appliedToleranceMinutes: existing
+                ? existing.appliedToleranceMinutes
+                : (schedule?.toleranceMinutes ?? null),
+
+              isRecovery: false,
+              isJustified: false,
+
+              justification: null,
+              justifiedAt: null,
+              justifiedBy: null,
+
+              observations,
+              registeredBy: userId,
+            } satisfies Prisma.AttendanceCreateManyInput;
+
+            if (existing) {
+              updates.push({
+                attendanceId: existing.id,
+                status: item.status,
+                observations,
+              });
+            } else {
+              inserts.push(data);
+            }
+
+            auditChanges.push({
+              enrollmentId: enrollment.id,
+              studentId: enrollment.studentId,
+
+              attendanceId: existing?.id ?? null,
+              previousStatus: existing?.status ?? null,
+
+              previousRegistrationMethod: existing?.registrationMethod ?? null,
+
+              previousObservations: existing?.observations ?? null,
+
+              status: item.status,
+              observations,
+
+              scheduledEarlyEntryTime: formatAttendanceTime(data.scheduledEarlyEntryTime),
+
+              scheduledEntryTime: formatAttendanceTime(data.scheduledEntryTime),
+
+              scheduledExitTime: formatAttendanceTime(data.scheduledExitTime),
+
+              appliedToleranceMinutes: data.appliedToleranceMinutes,
+            });
+          }
+
+          if (inserts.length > 0) {
+            await tx.attendance.createMany({
+              data: inserts,
+            });
+          }
+
+          const updated = await updateRollCallAttendances(tx, updates, now, userId);
+
+          if (auditChanges.length > 0) {
+            await this.audit.log(
+              {
+                module: 'ATTENDANCE',
+                action: 'BULK_UPDATE',
+                entity: 'CycleGroup',
+                entityId: context.group.id,
+
+                newData: {
+                  date: formatDateOnly(date),
+                  registeredAt: now.toISOString(),
+                  created: inserts.length,
+                  updated,
+                  changes: auditChanges,
+                },
+
+                description: 'Registro masivo mediante pase de lista.',
+
+                performedBy: userId,
+              },
+              tx,
+            );
+          }
+
+          return {
+            date: formatDateOnly(date),
+            cycleGroupId: context.group.id,
+            created: inserts.length,
+            updated,
+            unchanged,
+            total: inserts.length + updated,
+          };
+        },
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 20000,
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2034' || error.code === 'P2002')
+      ) {
+        throw new ConflictException(
+          'Las asistencias cambiaron durante el registro. Actualiza la lista y vuelve a intentarlo.',
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  private async loadContext(tx: Prisma.TransactionClient, groupId: number, date: Date) {
+    const dayOfWeek = getIsoWeekday(date);
+
+    const group = await tx.cycleGroup.findUnique({
+      where: {
+        id: groupId,
+      },
+
+      select: {
+        id: true,
+        name: true,
+        isActive: true,
+        shiftId: true,
+        modality: true,
+
+        earlyEntryTime: true,
+        entryTime: true,
+        exitTime: true,
+        toleranceMinutes: true,
+
+        shift: {
+          select: shiftSelect,
+        },
+
+        schedules: {
+          where: {
+            dayOfWeek,
+          },
+
+          select: {
+            earlyEntryTime: true,
+            entryTime: true,
+            exitTime: true,
+            toleranceMinutes: true,
+          },
+        },
+
+        cycle: {
+          select: {
+            id: true,
+            name: true,
+            status: true,
+            startDate: true,
+            endDate: true,
+            attendanceDays: true,
+            academicPeriodId: true,
+
+            academicPeriod: {
+              select: {
+                status: true,
+                startDate: true,
+                endDate: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!group) {
+      throw new NotFoundException('El grupo no existe.');
+    }
+
+    if (!group.isActive) {
+      throw new ConflictException('El grupo estÃ¡ inactivo.');
+    }
+
+    const cycle = group.cycle;
+    const period = cycle.academicPeriod;
+
+    if (cycle.status !== 'ACTIVE' || cycle.startDate > date || cycle.endDate < date) {
+      throw new ConflictException('El ciclo acadÃ©mico no estÃ¡ vigente.');
+    }
+
+    if (period.status !== 'ACTIVE' || period.startDate > date || period.endDate < date) {
+      throw new ConflictException('El periodo acadÃ©mico no estÃ¡ vigente.');
+    }
+
+    const events = await tx.academicCalendar.findMany({
+      where: {
+        academicPeriodId: cycle.academicPeriodId,
+        eventDate: date,
+        isActive: true,
+
+        OR: [{ cycleId: null }, { cycleId: cycle.id }],
+      },
+
+      select: {
+        cycleId: true,
+        title: true,
+        requiresAttendance: true,
+      },
+    });
+
+    const specificEvents = events.filter((event) => event.cycleId === cycle.id);
+
+    const applicableEvents = specificEvents.length > 0 ? specificEvents : events;
+
+    const suspended = applicableEvents.find((event) => !event.requiresAttendance);
+
+    if (suspended) {
+      throw new ConflictException(`No corresponde registrar asistencia: ${suspended.title}.`);
+    }
+
+    const specialClass = applicableEvents.some((event) => event.requiresAttendance);
+
+    if (!specialClass && !cycle.attendanceDays.includes(dayOfWeek)) {
+      throw new ConflictException('Hoy no corresponde asistir a clases.');
+    }
+
+    const enrollmentWhere = {
+      status: 'ACTIVE',
+
+      startDate: {
+        lte: date,
+      },
+
+      endDate: {
+        gte: date,
+      },
+    } satisfies Prisma.EnrollmentWhereInput;
+
+    const enrollments = await tx.enrollment.findMany({
+      where: {
+        ...enrollmentWhere,
+
+        cycleGroupId: groupId,
+        cycleId: cycle.id,
+
+        student: {
+          isActive: true,
+        },
+      },
+
+      select: {
+        id: true,
+        studentId: true,
+        modality: true,
+
+        shift: {
+          select: shiftSelect,
+        },
+
+        student: {
+          select: {
+            id: true,
+            code: true,
+            firstNames: true,
+            lastNames: true,
+
+            _count: {
+              select: {
+                enrollments: {
+                  where: enrollmentWhere,
+                },
+              },
+            },
+          },
+        },
+      },
+
+      orderBy: [
+        {
+          student: {
+            lastNames: 'asc',
+          },
+        },
+        {
+          student: {
+            firstNames: 'asc',
+          },
+        },
+      ],
+    });
+
+    const studentIds = enrollments.map((enrollment) => enrollment.studentId);
+
+    const attendances = studentIds.length
+      ? await tx.attendance.findMany({
+          where: {
+            attendanceDate: date,
+
+            studentId: {
+              in: studentIds,
+            },
+          },
+
+          select: attendanceSelect,
+        })
+      : [];
+
+    return {
+      group,
+
+      enrollments: enrollments.map((enrollment) => ({
+        id: enrollment.id,
+        studentId: enrollment.studentId,
+        modality: enrollment.modality,
+        shift: enrollment.shift,
+
+        student: {
+          id: enrollment.student.id,
+          code: enrollment.student.code,
+          firstNames: enrollment.student.firstNames,
+          lastNames: enrollment.student.lastNames,
+        },
+
+        activeEnrollmentCount: enrollment.student._count.enrollments,
+      })),
+
+      attendances,
+    };
+  }
+
+  private isLocked(attendance: RollCallAttendance | null, enrollmentId: number) {
+    if (!attendance) {
+      return false;
+    }
+
+    if (attendance.enrollmentId !== enrollmentId) {
+      return true;
+    }
+
+    if (attendance.isJustified) {
+      return true;
+    }
+
+    if (attendance.recovery) {
+      return true;
+    }
+
+    return !(attendance.status === 'ABSENT' && attendance.registrationMethod === 'SYSTEM');
+  }
+}
+
+========== attendance-absences.service.ts ==========
+
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
+
+import { Prisma } from '../../generated/prisma/client';
+
+import { PrismaService } from '../../database/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
+
+import { formatDateOnly } from '../../common/utils/date.util';
+
+import {
+  getAttendanceDate,
+  getIsoWeekday,
+  getLimaTimeSeconds,
+  resolveAttendanceSchedule,
+  validateAttendanceSchedule,
+} from './attendance-time.util';
+
+const shiftSelect = {
+  id: true,
+  isActive: true,
+  earlyEntryTime: true,
+  startTime: true,
+  endTime: true,
+  toleranceMinutes: true,
+} satisfies Prisma.ShiftSelect;
+
+@Injectable()
+export class AttendanceAbsencesService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  async reconcileToday(userId: string) {
+    const now = new Date();
+    const date = getAttendanceDate(now);
+    const dayOfWeek = getIsoWeekday(date);
+    const currentSeconds = getLimaTimeSeconds(now);
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const enrollments = await tx.enrollment.findMany({
+            where: {
+              status: 'ACTIVE',
+
+              startDate: {
+                lte: date,
+              },
+
+              endDate: {
+                gte: date,
+              },
+
+              student: {
+                isActive: true,
+              },
+
+              cycle: {
+                status: 'ACTIVE',
+
+                startDate: {
+                  lte: date,
+                },
+
+                endDate: {
+                  gte: date,
+                },
+
+                academicPeriod: {
+                  status: 'ACTIVE',
+
+                  startDate: {
+                    lte: date,
+                  },
+
+                  endDate: {
+                    gte: date,
+                  },
+                },
+              },
+            },
+
+            select: {
+              id: true,
+              studentId: true,
+              cycleId: true,
+              shiftId: true,
+              modality: true,
+
+              student: {
+                select: {
+                  code: true,
+                  firstNames: true,
+                  lastNames: true,
+                },
+              },
+
+              cycle: {
+                select: {
+                  academicPeriodId: true,
+                  attendanceDays: true,
+                },
+              },
+
+              shift: {
+                select: shiftSelect,
+              },
+
+              cycleGroup: {
+                select: {
+                  id: true,
+                  shiftId: true,
+                  modality: true,
+                  isActive: true,
+                  earlyEntryTime: true,
+                  entryTime: true,
+                  exitTime: true,
+                  toleranceMinutes: true,
+
+                  shift: {
+                    select: shiftSelect,
+                  },
+
+                  schedules: {
+                    where: {
+                      dayOfWeek,
+                    },
+
+                    select: {
+                      earlyEntryTime: true,
+                      entryTime: true,
+                      exitTime: true,
+                      toleranceMinutes: true,
+                    },
+                  },
+                },
+              },
+            },
+          });
+
+          if (enrollments.length === 0) {
+            return {
+              date: formatDateOnly(date),
+              evaluated: 0,
+              generated: 0,
+              alreadyRegistered: 0,
+              waiting: 0,
+              virtual: 0,
+              noClass: 0,
+              configurationErrors: [],
+            };
+          }
+
+          const periodIds = [
+            ...new Set(enrollments.map((enrollment) => enrollment.cycle.academicPeriodId)),
+          ];
+
+          const studentIds = [...new Set(enrollments.map((enrollment) => enrollment.studentId))];
+
+          const [calendarEvents, attendances] = await Promise.all([
+            tx.academicCalendar.findMany({
+              where: {
+                academicPeriodId: {
+                  in: periodIds,
+                },
+
+                eventDate: date,
+                isActive: true,
+              },
+
+              select: {
+                academicPeriodId: true,
+                cycleId: true,
+                requiresAttendance: true,
+              },
+            }),
+
+            tx.attendance.findMany({
+              where: {
+                attendanceDate: date,
+
+                studentId: {
+                  in: studentIds,
+                },
+              },
+
+              select: {
+                studentId: true,
+              },
+            }),
+          ]);
+
+          const registeredStudents = new Set(attendances.map((attendance) => attendance.studentId));
+
+          const enrollmentCounts = new Map<number, number>();
+
+          for (const enrollment of enrollments) {
+            enrollmentCounts.set(
+              enrollment.studentId,
+              (enrollmentCounts.get(enrollment.studentId) ?? 0) + 1,
+            );
+          }
+
+          type CalendarEvent = (typeof calendarEvents)[number];
+
+          const generalEvents = new Map<number, CalendarEvent[]>();
+
+          const cycleEvents = new Map<number, CalendarEvent[]>();
+
+          for (const event of calendarEvents) {
+            const events = event.cycleId === null ? generalEvents : cycleEvents;
+
+            const key = event.cycleId ?? event.academicPeriodId;
+
+            const current = events.get(key) ?? [];
+
+            current.push(event);
+
+            events.set(key, current);
+          }
+
+          const pending: Prisma.AttendanceCreateManyInput[] = [];
+
+          const configurationErrors: {
+            studentId: number;
+            enrollmentId: number;
+            studentCode: string;
+            message: string;
+          }[] = [];
+
+          let alreadyRegistered = 0;
+          let waiting = 0;
+          let virtual = 0;
+          let noClass = 0;
+
+          const evaluatedStudents = new Set<number>();
+
+          for (const enrollment of enrollments) {
+            const studentId = enrollment.studentId;
+
+            if (evaluatedStudents.has(studentId)) {
+              continue;
+            }
+
+            evaluatedStudents.add(studentId);
+
+            if (registeredStudents.has(studentId)) {
+              alreadyRegistered++;
+
+              continue;
+            }
+
+            const addError = (message: string) => {
+              configurationErrors.push({
+                studentId,
+                enrollmentId: enrollment.id,
+                studentCode: enrollment.student.code,
+                message,
+              });
+            };
+
+            if ((enrollmentCounts.get(studentId) ?? 0) > 1) {
+              addError('El estudiante tiene mÃ¡s de una matrÃ­cula vigente.');
+
+              continue;
+            }
+
+            const group = enrollment.cycleGroup;
+
+            const modality = enrollment.modality ?? group?.modality;
+
+            if (modality === 'VIRTUAL') {
+              virtual++;
+
+              continue;
+            }
+
+            const events =
+              cycleEvents.get(enrollment.cycleId) ??
+              generalEvents.get(enrollment.cycle.academicPeriodId) ??
+              [];
+
+            const suspended = events.some((event) => !event.requiresAttendance);
+
+            if (suspended) {
+              noClass++;
+
+              continue;
+            }
+
+            const specialClass = events.some((event) => event.requiresAttendance);
+
+            if (!specialClass && !enrollment.cycle.attendanceDays.includes(dayOfWeek)) {
+              noClass++;
+
+              continue;
+            }
+
+            if (group && !group.isActive) {
+              addError('El grupo de matrÃ­cula estÃ¡ inactivo.');
+
+              continue;
+            }
+
+            const shift = enrollment.shift ?? group?.shift ?? null;
+
+            if (!shift || !shift.isActive) {
+              addError('El turno de matrÃ­cula no estÃ¡ disponible.');
+
+              continue;
+            }
+
+            if (group?.shiftId && group.shiftId !== shift.id) {
+              addError('El turno no coincide con el grupo asignado.');
+
+              continue;
+            }
+
+            const specific = group?.schedules[0] ?? null;
+
+            const resolved = resolveAttendanceSchedule(specific, group, shift);
+
+            let schedule: ReturnType<typeof validateAttendanceSchedule>;
+
+            try {
+              schedule = validateAttendanceSchedule(resolved);
+            } catch (error) {
+              if (!(error instanceof BadRequestException)) {
+                throw error;
+              }
+
+              addError(error.message);
+
+              continue;
+            }
+
+            if (currentSeconds <= schedule.deadlineSeconds) {
+              waiting++;
+
+              continue;
+            }
+
+            pending.push({
+              studentId,
+              enrollmentId: enrollment.id,
+              actualShiftId: shift.id,
+
+              attendanceDate: date,
+              entryAt: null,
+
+              status: 'ABSENT',
+              registrationMethod: 'SYSTEM',
+
+              scheduledEarlyEntryTime: schedule.earlyEntryTime,
+
+              scheduledEntryTime: schedule.entryTime,
+
+              scheduledExitTime: schedule.exitTime,
+
+              appliedToleranceMinutes: schedule.toleranceMinutes,
+
+              isRecovery: false,
+              isJustified: false,
+
+              registeredBy: userId,
+            });
+          }
+
+          let generated = 0;
+
+          if (pending.length > 0) {
+            const result = await tx.attendance.createMany({
+              data: pending,
+              skipDuplicates: true,
+            });
+
+            generated = result.count;
+          }
+
+          if (generated > 0) {
+            await this.auditService.log(
+              {
+                module: 'ATTENDANCE',
+                action: 'BULK_UPDATE',
+                entity: 'attendances',
+
+                newData: {
+                  date: formatDateOnly(date),
+                  evaluated: studentIds.length,
+                  generated,
+                  attempted: pending.length,
+                },
+
+                description: 'GeneraciÃ³n automÃ¡tica de faltas por tolerancia vencida.',
+
+                performedBy: userId,
+              },
+              tx,
+            );
+          }
+
+          return {
+            date: formatDateOnly(date),
+            evaluated: studentIds.length,
+            generated,
+            alreadyRegistered,
+            waiting,
+            virtual,
+            noClass,
+            configurationErrors,
+          };
+        },
+
+        {
+          isolationLevel: 'Serializable',
+          maxWait: 5000,
+          timeout: 15000,
+        },
+      );
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
+        throw new ConflictException(
+          'Las asistencias cambiaron durante la conciliaciÃ³n. Vuelve a intentarlo.',
+        );
+      }
+
+      throw error;
+    }
+  }
+}
+
+========== attendance-time.util.ts ==========
+
+import { BadRequestException } from '@nestjs/common';
+
+type ScheduleValues = {
+  earlyEntryTime?: Date | null;
+  entryTime: Date | null;
+  exitTime: Date | null;
+  toleranceMinutes: number | null;
+};
+
+type ShiftValues = {
+  earlyEntryTime?: Date | null;
+  startTime: Date | null;
+  endTime: Date | null;
+  toleranceMinutes: number;
+};
+
+type ResolvedSchedule = {
+  earlyEntryTime: Date | null;
+  entryTime: Date | null;
+  exitTime: Date | null;
+  toleranceMinutes: number;
+};
+
+export function getAttendanceDate(instant: Date): Date {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Lima',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(instant);
+
+  const year = parts.find((part) => part.type === 'year')!.value;
+
+  const month = parts.find((part) => part.type === 'month')!.value;
+
+  const day = parts.find((part) => part.type === 'day')!.value;
+
+  return new Date(`${year}-${month}-${day}T00:00:00.000Z`);
+}
+
+export function getIsoWeekday(date: Date) {
+  return date.getUTCDay() || 7;
+}
+
+export function parseAttendanceTime(value: string): Date {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+    throw new BadRequestException('Horario invÃ¡lido.');
+  }
+
+  return new Date(`1970-01-01T${value}:00.000Z`);
+}
+
+export function formatAttendanceTime(value: Date | null) {
+  return value ? value.toISOString().slice(11, 16) : null;
+}
+
+export function resolveAttendanceSchedule(
+  specific: ScheduleValues | null,
+  group: ScheduleValues | null,
+  shift: ShiftValues | null,
+): ResolvedSchedule {
+  const entryTime = specific?.entryTime ?? group?.entryTime ?? shift?.startTime ?? null;
+
+  return {
+    earlyEntryTime:
+      specific?.earlyEntryTime ?? group?.earlyEntryTime ?? shift?.earlyEntryTime ?? entryTime,
+
+    entryTime,
+
+    exitTime: specific?.exitTime ?? group?.exitTime ?? shift?.endTime ?? null,
+
+    toleranceMinutes:
+      specific?.toleranceMinutes ?? group?.toleranceMinutes ?? shift?.toleranceMinutes ?? 0,
+  };
+}
+
+export function getLimaTimeSeconds(instant: Date) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'America/Lima',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(instant);
+
+  const hour = Number(parts.find((part) => part.type === 'hour')!.value);
+
+  const minute = Number(parts.find((part) => part.type === 'minute')!.value);
+
+  const second = Number(parts.find((part) => part.type === 'second')!.value);
+
+  return hour * 3600 + minute * 60 + second;
+}
+
+export function getScheduleTimeSeconds(value: Date) {
+  return value.getUTCHours() * 3600 + value.getUTCMinutes() * 60 + value.getUTCSeconds();
+}
+
+export function validateAttendanceSchedule(schedule: ResolvedSchedule) {
+  if (!schedule.earlyEntryTime || !schedule.entryTime || !schedule.exitTime) {
+    throw new BadRequestException('El horario de asistencia no estÃ¡ completamente configurado.');
+  }
+
+  const early = getScheduleTimeSeconds(schedule.earlyEntryTime);
+
+  const start = getScheduleTimeSeconds(schedule.entryTime);
+
+  const end = getScheduleTimeSeconds(schedule.exitTime);
+
+  if (early > start) {
+    throw new BadRequestException(
+      'La entrada anticipada no puede ser posterior al inicio de clases.',
+    );
+  }
+
+  if (end <= start) {
+    throw new BadRequestException('La salida debe ser posterior al inicio de clases.');
+  }
+
+  if (!Number.isInteger(schedule.toleranceMinutes) || schedule.toleranceMinutes < 0) {
+    throw new BadRequestException('La tolerancia del horario es invÃ¡lida.');
+  }
+
+  const deadline = start + schedule.toleranceMinutes * 60;
+
+  if (deadline > end) {
+    throw new BadRequestException('La tolerancia supera el horario de salida.');
+  }
+
+  return {
+    earlyEntryTime: schedule.earlyEntryTime,
+
+    entryTime: schedule.entryTime,
+
+    exitTime: schedule.exitTime,
+
+    toleranceMinutes: schedule.toleranceMinutes,
+
+    earlySeconds: early,
+    entrySeconds: start,
+    exitSeconds: end,
+    deadlineSeconds: deadline,
+  };
+}
+
+export function classifyAttendance(
+  entryAt: Date,
+  scheduledEntryTime: Date,
+  toleranceMinutes: number,
+): 'PRESENT' | 'LATE' {
+  const arrival = getLimaTimeSeconds(entryAt);
+
+  const deadline = getScheduleTimeSeconds(scheduledEntryTime) + toleranceMinutes * 60;
+
+  return arrival <= deadline ? 'PRESENT' : 'LATE';
+}
+
+export function evaluateAttendanceWindow(
+  instant: Date,
+  schedule: ResolvedSchedule,
+): 'BEFORE_WINDOW' | 'PRESENT' | 'LATE' | 'AFTER_WINDOW' {
+  const valid = validateAttendanceSchedule(schedule);
+
+  const arrival = getLimaTimeSeconds(instant);
+
+  if (arrival < valid.earlySeconds) {
+    return 'BEFORE_WINDOW';
+  }
+
+  if (arrival > valid.exitSeconds) {
+    return 'AFTER_WINDOW';
+  }
+
+  return arrival <= valid.deadlineSeconds ? 'PRESENT' : 'LATE';
+}
+
+========== attendance-recovery-overlap.util.ts ==========
+
+import { getScheduleTimeSeconds } from './attendance-time.util';
+
+export function schedulesOverlap(
+  firstEntry: Date,
+  firstExit: Date,
+  secondEntry: Date,
+  secondExit: Date,
+): boolean {
+  const firstStart = getScheduleTimeSeconds(firstEntry);
+  const firstEnd = getScheduleTimeSeconds(firstExit);
+
+  const secondStart = getScheduleTimeSeconds(secondEntry);
+  const secondEnd = getScheduleTimeSeconds(secondExit);
+
+  return firstStart < secondEnd && secondStart < firstEnd;
+}
+
+========== academic-calendar.util.ts ==========
+
+import { BadRequestException } from '@nestjs/common';
+
+import { AcademicCalendarEventType } from '../../generated/prisma/client';
+
+export function validateCalendarEventType(
+  eventType: AcademicCalendarEventType,
+  requiresAttendance: boolean,
+): void {
+  if (['HOLIDAY', 'SUSPENSION'].includes(eventType) && requiresAttendance) {
+    throw new BadRequestException('Los feriados y suspensiones no requieren asistencia.');
+  }
+
+  if (['RECOVERY', 'SPECIAL_CLASS'].includes(eventType) && !requiresAttendance) {
+    throw new BadRequestException(
+      'Las recuperaciones de clases y clases extraordinarias requieren asistencia.',
+    );
+  }
+}
+
+export function resolveCalendarAttendance(
+  cycleId: number,
+  attendanceDays: number[],
+  dayOfWeek: number,
+  events: {
+    cycleId: number | null;
+    requiresAttendance: boolean;
+  }[],
+): boolean {
+  const specificEvents = events.filter((event) => event.cycleId === cycleId);
+
+  const applicableEvents =
+    specificEvents.length > 0 ? specificEvents : events.filter((event) => event.cycleId === null);
+
+  if (applicableEvents.length === 0) {
+    return attendanceDays.includes(dayOfWeek);
+  }
+
+  return applicableEvents.every((event) => event.requiresAttendance);
+}
